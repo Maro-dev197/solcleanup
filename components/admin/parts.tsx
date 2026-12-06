@@ -114,19 +114,34 @@ export function Kpi({
   );
 }
 
-export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void }) {
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  id = "seg",
+  size = "md",
+  label,
+}: {
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (v: T) => void;
+  /** Unique per control on the page, so each one's pill animates on its own. */
+  id?: string;
+  size?: "sm" | "md";
+  label?: string;
+}) {
   return (
-    <div role="radiogroup" className="relative inline-flex rounded-xl border border-line bg-raised p-1">
+    <div role="radiogroup" aria-label={label} className="relative inline-flex rounded-xl border border-line bg-raised p-1">
       {options.map((o) => (
         <button
           key={o.value}
           role="radio"
           aria-checked={value === o.value}
           onClick={() => onChange(o.value)}
-          className={`relative h-8 rounded-lg px-3 text-14 transition-colors ${value === o.value ? "text-hi" : "text-meta hover:text-hi"}`}
+          className={`relative rounded-lg transition-colors ${size === "sm" ? "h-7 px-2.5 text-12" : "h-8 px-3 text-14"} ${value === o.value ? "text-hi" : "text-meta hover:text-hi"}`}
         >
           {value === o.value && (
-            <motion.span layoutId="seg-pill" className="absolute inset-0 rounded-lg bg-overlay" transition={{ type: "spring", stiffness: 500, damping: 40 }} />
+            <motion.span layoutId={`${id}-pill`} className="absolute inset-0 rounded-lg bg-overlay" transition={{ type: "spring", stiffness: 500, damping: 40 }} />
           )}
           <span className="relative">{o.label}</span>
         </button>
@@ -171,9 +186,19 @@ export function ScoreBar({ score }: { score: number }) {
 }
 
 /** Animated bar chart for a daily series. */
-export function Bars({ data, label, format = int }: { data: { day: string; value: number }[]; label: string; format?: (n: number) => string }) {
+export function Bars({
+  data,
+  label,
+  format = int,
+}: {
+  /** `tick` is the short label under the chart and in the tooltip (defaults to MM-DD of `day`). */
+  data: { day: string; value: number; tick?: string }[];
+  label: string;
+  format?: (n: number) => string;
+}) {
+  const tick = (d: { day: string; tick?: string } | undefined) => d?.tick ?? d?.day.slice(5);
   const max = Math.max(1, ...data.map((d) => d.value));
-  if (data.length === 0) return <p className="py-10 text-center text-14 text-meta">No data yet for this period.</p>;
+  if (data.length === 0 || data.every((d) => d.value === 0)) return <p className="py-10 text-center text-14 text-meta">No data yet for this period.</p>;
   return (
     <div>
       <div className="flex h-32 items-end justify-center gap-1" role="img" aria-label={label}>
@@ -186,14 +211,14 @@ export function Bars({ data, label, format = int }: { data: { day: string; value
               transition={{ duration: 0.6, delay: i * 0.02, ease: [0.16, 1, 0.3, 1] }}
             />
             <span className="pointer-events-none absolute -top-7 left-1/2 z-10 hidden -translate-x-1/2 whitespace-nowrap rounded-md border border-line bg-raised px-2 py-0.5 text-12 text-hi group-hover:block">
-              {d.day.slice(5)} · {format(d.value)}
+              {tick(d)} · {format(d.value)}
             </span>
           </div>
         ))}
       </div>
       <div className={`mt-2 flex font-mono text-12 text-meta ${data.length > 1 ? "justify-between" : "justify-center"}`}>
-        <span>{data[0]?.day.slice(5)}</span>
-        {data.length > 1 && <span>{data.at(-1)?.day.slice(5)}</span>}
+        <span>{tick(data[0])}</span>
+        {data.length > 1 && <span>{tick(data.at(-1))}</span>}
       </div>
     </div>
   );
