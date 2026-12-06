@@ -8,8 +8,8 @@
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, Coins, Copy, Link2, Loader2, Pencil, Shuffle, X, type LucideIcon } from "lucide-react";
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { FEE_PERCENT_LABEL, REFERRAL_CODE_RE, referralCodeMessage, referralShareBps } from "@/lib/config";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { REFERRAL_CODE_RE, REFERRAL_SHARE_BPS, clampShareBps, referralCodeMessage } from "@/lib/config";
 import { formatSol, shortAddress } from "@/lib/format";
 import { Button } from "@/components/ui/Button";
 import { ConnectButton } from "@/components/ui/ConnectButton";
@@ -21,8 +21,8 @@ type Data =
   | { s: "loading" }
   | { s: "off" }
   | { s: "error"; message: string }
-  | { s: "none" }
-  | { s: "ready"; code: string; claims: number; earnedLamports: number };
+  | { s: "none"; shareBps: number }
+  | { s: "ready"; code: string; shareBps: number; claims: number; earnedLamports: number };
 
 const card = "rounded-3xl border border-line bg-raised shadow-[0_24px_56px_-32px_rgb(var(--shadow-ink)/0.5)]";
 
@@ -59,7 +59,6 @@ export function RewardsView() {
   const { publicKey, signMessage } = useWallet();
   const { connection } = useConnection();
   const wallet = publicKey?.toBase58() ?? null;
-  const SHARE = `${referralShareBps(wallet) / 100}%`;
 
   const [data, setData] = useState<Data>({ s: "idle" });
   const [funded, setFunded] = useState<boolean | null>(null);
@@ -69,16 +68,25 @@ export function RewardsView() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // The wallet the latest load is for: a slower answer for a previous wallet is ignored.
+  const current = useRef<string | null>(null);
   const load = useCallback(async (w: string) => {
-    setData({ s: "loading" });
+    current.current = w;
+    const set = (d: Data) => {
+      if (current.current === w) setData(d);
+    };
+    set({ s: "loading" });
     try {
-      const res = await fetch(`/api/referral?wallet=${encodeURIComponent(w)}`);
-      if (res.status === 503) return setData({ s: "off" });
-      if (!res.ok) return setData({ s: "error", message: "Couldn't load your rewards" });
-      const d = (await res.json()) as { code: string | null; claims?: number; earnedLamports?: number };
-      setData(d.code ? { s: "ready", code: d.code, claims: d.claims ?? 0, earnedLamports: d.earnedLamports ?? 0 } : { s: "none" });
+      const res = await fetch(`/api/referral?wallet=${encodeURIComponent(w)}`, { cache: "no-store" });
+      if (res.status === 503) return set({ s: "off" });
+      if (!res.ok) return set({ s: "error", message: "Couldn't load your rewards" });
+      const d = (await res.json()) as { code?: string | null; wallet?: string; shareBps?: number; claims?: number; earnedLamports?: number };
+      // Never show an answer that is about another wallet.
+      if (d.wallet !== w) return set({ s: "error", message: "Couldn't load your rewards" });
+      const shareBps = clampShareBps(d.shareBps);
+      set(d.code ? { s: "ready", code: d.code, shareBps, claims: d.claims ?? 0, earnedLamports: d.earnedLamports ?? 0 } : { s: "none", shareBps });
     } catch {
-      setData({ s: "error", message: "Couldn't load your rewards" });
+      set({ s: "error", message: "Couldn't load your rewards" });
     }
   }, []);
 
@@ -86,6 +94,7 @@ export function RewardsView() {
     setEditing(false);
     setFormError(null);
     if (!wallet || !publicKey) {
+      current.current = null;
       setData({ s: "idle" });
       setFunded(null);
       return;
@@ -143,6 +152,9 @@ export function RewardsView() {
   };
 
   const code = data.s === "ready" ? data.code : null;
+  // The wallet's own rate (set per referrer by the admin), else the default.
+  const shareBps = data.s === "ready" || data.s === "none" ? data.shareBps : REFERRAL_SHARE_BPS;
+  const SHARE = `${shareBps / 100}%`;
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   const link = code ? `${origin}/?ref=${code}` : "";
   const copy = async () => {
