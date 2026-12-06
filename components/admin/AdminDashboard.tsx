@@ -9,11 +9,10 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   Ban,
   Bot,
+  CalendarDays,
   Coins,
-  ExternalLink,
   Eye,
   Globe2,
-  Link2,
   LogOut,
   MapPin,
   Radar,
@@ -21,17 +20,15 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  Trophy,
   Users,
   Wallet,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/Button";
-import { solscanAccount } from "@/lib/config";
+import { ClaimsCard, ClaimsChartCard, ReferralsCard, type Claims, type Range } from "./ClaimsPanels";
 import { Globe } from "./Globe";
 import { Bars, Card, Empty, Kpi, LevelBadge, ScoreBar, Segmented, ago, flag, int, readable, short, sol, type Level } from "./parts";
 
-type Range = "24h" | "7d" | "30d";
 
 interface Overview {
   visits: number;
@@ -41,16 +38,6 @@ interface Overview {
   countries: { code: string; name: string; visits: number }[];
   securityEvents: number;
   bans: number;
-}
-
-interface Claims {
-  totals: { claims: number; wallets: number; netLamports: number; feeLamports: number; referralLamports: number };
-  top: { wallet: string; claims: number; netLamports: number; feeLamports: number; last: number }[];
-  days: { day: string; claims: number; netLamports: number }[];
-  recent: { signature: string; wallet: string; time: number; netLamports: number }[];
-  analysed: number;
-  partial: boolean;
-  referrers: { code: string; wallet: string; claims: number; earned_lamports: number; fee_lamports: number; last_claim: string | null }[];
 }
 
 interface Assessment {
@@ -105,6 +92,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
+const RANGE_LABEL: Record<Range, string> = { "24h": "last 24h", "7d": "last 7 days", "30d": "last 30 days" };
+
 const KIND_LABEL: Record<string, string> = {
   probe: "Scan",
   injection: "SQL injection",
@@ -142,23 +131,60 @@ export function AdminDashboard({ wallet, onSignedOut }: { wallet: string; onSign
     [range, guard],
   );
 
-  const loadAll = useCallback(
-    async (refreshClaims = false) => {
-      setLoading(true);
-      setError(null);
-      await Promise.all([
-        api<Overview>(`/api/control/overview?range=${range}`).then(setOverview, guard),
-        api<Claims>(`/api/control/claims${refreshClaims ? "?refresh=1" : ""}`).then(setClaims, guard),
-        loadSecurity(),
-      ]);
-      setLoading(false);
-    },
-    [range, guard, loadSecurity],
-  );
+  // Each claims call also reads new transactions from the chain; one at a time.
+  const claimsBusy = useRef(false);
+  const loadClaims = useCallback(async () => {
+    if (claimsBusy.current) return;
+    claimsBusy.current = true;
+    try {
+      setClaims(await api<Claims>(`/api/control/claims?range=${range}`));
+    } catch (e) {
+      guard(e);
+    } finally {
+      claimsBusy.current = false;
+    }
+  }, [range, guard]);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    await Promise.all([api<Overview>(`/api/control/overview?range=${range}`).then(setOverview, guard), loadClaims(), loadSecurity()]);
+    setLoading(false);
+  }, [range, guard, loadSecurity, loadClaims]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // Claims are live too: every 20 seconds, or right away while older ones are still being read.
+  const pending = claims?.sync.pending ?? 0;
+  useEffect(() => {
+    const id = setTimeout(
+      () => {
+        if (document.visibilityState === "visible") void loadClaims();
+      },
+      pending > 0 && !claims?.sync.error ? 1500 : 20_000,
+    );
+    return () => clearTimeout(id);
+  }, [claims, pending, loadClaims]);
+
+  const saveReferrer = useCallback(
+    async (body: Record<string, unknown>): Promise<string | null> => {
+      try {
+        await api("/api/control/referrers", { method: "POST", body: JSON.stringify(body) });
+        setToast(body.action === "create" ? `Added ${String(body.code)}.` : `Saved ${String(body.newCode ?? body.code)}. New claims use it right away.`);
+        void loadClaims();
+        return null;
+      } catch (e) {
+        if (e instanceof SignedOut) {
+          onSignedOut();
+          return "Signed out";
+        }
+        return e instanceof Error ? e.message : String(e);
+      }
+    },
+    [loadClaims, onSignedOut],
+  );
 
   // The security room is live: refresh every 15 seconds while the tab is visible.
   useEffect(() => {
@@ -231,7 +257,7 @@ export function AdminDashboard({ wallet, onSignedOut }: { wallet: string; onSign
               { value: "30d", label: "30 days" },
             ]}
           />
-          <Button size="md" onClick={() => void loadAll(true)} aria-label="Refresh everything">
+          <Button size="md" onClick={() => void loadAll()} aria-label="Refresh everything">
             <RotateCw size={16} strokeWidth={1.5} className={loading ? "animate-spin motion-reduce:animate-none" : ""} aria-hidden />
             Refresh
           </Button>
@@ -267,33 +293,43 @@ export function AdminDashboard({ wallet, onSignedOut }: { wallet: string; onSign
       </AnimatePresence>
 
       {/* KPIs */}
-      <div className="mt-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
-        <Kpi index={0} label="Visits" value={overview?.visits ?? 0} icon={<Eye size={16} strokeWidth={1.5} />} foot={`${overview?.countries.length ?? 0} ${overview?.countries.length === 1 ? "country" : "countries"}`} />
+      <div className="mt-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-5">
+        <Kpi index={0} label="Visits" value={overview?.visits ?? 0} icon={<Eye size={16} strokeWidth={1.5} />} foot={`${overview?.countries.length ?? 0} ${overview?.countries.length === 1 ? "country" : "countries"} · ${RANGE_LABEL[range]}`} />
         <Kpi
           index={1}
-          label="SOL returned to users"
-          value={(claims?.totals.netLamports ?? 0) / 1e9}
+          label="SOL returned"
+          value={(claims?.all.net ?? 0) / 1e9}
           format={(n) => n.toFixed(3)}
           icon={<Coins size={16} strokeWidth={1.5} />}
           tone="accent"
-          foot={`${int(claims?.totals.claims ?? 0)} claims · all time`}
+          foot={`${int(claims?.all.claims ?? 0)} claims · ${int(claims?.all.wallets ?? 0)} wallets · all time`}
         />
         <Kpi
           index={2}
           label="Fees earned"
-          value={(claims?.totals.feeLamports ?? 0) / 1e9}
+          value={(claims?.all.fee ?? 0) / 1e9}
           format={(n) => n.toFixed(4)}
           icon={<Wallet size={16} strokeWidth={1.5} />}
-          foot={`${int(claims?.totals.wallets ?? 0)} different ${claims?.totals.wallets === 1 ? "wallet" : "wallets"}`}
+          foot={`+${sol(claims?.all.referral ?? 0)} paid to referrers`}
         />
         <Kpi
           index={3}
-          label="Attacks logged"
-          value={security?.total ?? 0}
-          icon={<ShieldAlert size={16} strokeWidth={1.5} />}
-          tone={security && security.attacking > 0 ? "danger" : "default"}
-          foot={`${security?.bans.length ?? 0} ${security?.bans.length === 1 ? "IP" : "IPs"} banned`}
+          label="Claimed today"
+          value={(claims?.today.net ?? 0) / 1e9}
+          format={(n) => n.toFixed(3)}
+          icon={<CalendarDays size={16} strokeWidth={1.5} />}
+          foot={`${int(claims?.today.claims ?? 0)} ${claims?.today.claims === 1 ? "claim" : "claims"} · fees ${sol(claims?.today.fee ?? 0)}`}
         />
+        <div className="col-span-2 lg:col-span-1">
+          <Kpi
+            index={4}
+            label="Attacks logged"
+            value={security?.total ?? 0}
+            icon={<ShieldAlert size={16} strokeWidth={1.5} />}
+            tone={security && security.attacking > 0 ? "danger" : "default"}
+            foot={`${security?.bans.length ?? 0} ${security?.bans.length === 1 ? "IP" : "IPs"} banned · ${RANGE_LABEL[range]}`}
+          />
+        </div>
       </div>
 
       {/* Globe + countries */}
@@ -358,62 +394,13 @@ export function AdminDashboard({ wallet, onSignedOut }: { wallet: string; onSign
 
       {/* Claims */}
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <Card
-          index={7}
-          title="Top claimers"
-          icon={<Trophy size={18} strokeWidth={1.5} />}
-          action={claims && <span className="text-12 text-meta">{int(claims.analysed)} claims read from the chain{claims.partial ? " (more loading)" : ""}</span>}
-        >
-          {claims && claims.top.length > 0 ? (
-            <ol className="flex flex-col">
-              {claims.top.slice(0, 10).map((w, i) => (
-                <motion.li
-                  key={w.wallet}
-                  initial={{ opacity: 0, x: -8 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ delay: i * 0.03 }}
-                  className="flex items-center gap-3 border-b border-line py-2.5 last:border-0"
-                >
-                  <span className={`w-6 text-center font-mono text-14 ${i < 3 ? "text-accent-ink" : "text-meta"}`}>{i + 1}</span>
-                  <a href={solscanAccount(w.wallet)} target="_blank" rel="noreferrer" className="flex flex-1 items-center gap-1.5 font-mono text-14 text-hi hover:text-accent-ink">
-                    {short(w.wallet, 5)}
-                    <ExternalLink size={12} strokeWidth={1.5} className="text-meta" aria-hidden />
-                  </a>
-                  <span className="text-12 text-meta">{w.claims}×</span>
-                  <span className="w-24 text-right font-mono text-14 tnum text-accent-ink">+{sol(w.netLamports)}</span>
-                </motion.li>
-              ))}
-            </ol>
-          ) : (
-            <Empty>{claims ? "No claims yet." : "Reading the fee wallet's history…"}</Empty>
-          )}
-        </Card>
-        <div className="grid gap-4">
-          <Card index={8} title="Top referrers" icon={<Link2 size={18} strokeWidth={1.5} />}>
-            {claims && claims.referrers.length > 0 ? (
-              <ol className="flex flex-col">
-                {claims.referrers.slice(0, 6).map((r, i) => (
-                  <li key={r.code} className="flex items-center gap-3 border-b border-line py-2 last:border-0">
-                    <span className={`w-6 text-center font-mono text-14 ${i < 3 ? "text-accent-ink" : "text-meta"}`}>{i + 1}</span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-14 text-hi">{r.code}</span>
-                      <a href={solscanAccount(r.wallet)} target="_blank" rel="noreferrer" className="font-mono text-12 text-meta hover:text-accent-ink">
-                        {short(r.wallet)}
-                      </a>
-                    </span>
-                    <span className="text-12 text-meta">{int(Number(r.claims))} claims</span>
-                    <span className="w-24 text-right font-mono text-14 tnum text-hi">{sol(Number(r.earned_lamports))}</span>
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              <Empty>No referred claims yet.</Empty>
-            )}
-          </Card>
-          <Card index={9} title="Claims per day" icon={<Coins size={18} strokeWidth={1.5} />}>
-            <Bars data={(claims?.days ?? []).map((d) => ({ day: d.day, value: d.claims }))} label="Claims per day" />
-          </Card>
-        </div>
+        <ClaimsCard claims={claims} index={7} />
+        <ClaimsChartCard claims={claims} index={8} />
+      </div>
+
+      {/* Referrals */}
+      <div className="mt-4">
+        <ReferralsCard claims={claims} index={9} onSave={saveReferrer} />
       </div>
 
       {/* Security room */}
@@ -501,7 +488,7 @@ export function AdminDashboard({ wallet, onSignedOut }: { wallet: string; onSign
       </div>
 
       <p className="mt-8 text-center text-12 text-meta">
-        Visits are anonymous (section + country/city, no IP). Attack logs keep the IP for 30 days. Claims are read live from the fee wallet on-chain.
+        Visits are anonymous (section + country/city, no IP). Attack logs keep the IP for 30 days. Claims are read from the fee wallet&apos;s public history and saved.
       </p>
 
       <AnimatePresence>
