@@ -3,7 +3,7 @@
  * this browser for 30 days (first link wins). At claim time the code is
  * resolved to the referrer's wallet, which receives its share on-chain.
  */
-import { REFERRAL_CODE_RE } from "./config";
+import { REFERRAL_CODE_RE, clampShareBps } from "./config";
 
 const KEY = "solcleanup-ref";
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -39,13 +39,16 @@ export function captureReferral(): void {
 
 export const storedReferralCode = (): string | null => read()?.code ?? null;
 
-/** The wallet behind a code, or null if unknown or the server isn't configured. */
-export async function resolveReferrer(code: string): Promise<string | null> {
+/** The wallet behind a code and its reward rate, or null if unknown or the server isn't configured. */
+export async function resolveReferrer(code: string): Promise<{ wallet: string; shareBps: number } | null> {
   try {
-    const res = await fetch(`/api/referral?code=${encodeURIComponent(code)}`);
+    const res = await fetch(`/api/referral?code=${encodeURIComponent(code)}`, { cache: "no-store" });
     if (!res.ok) return null;
-    const data = (await res.json()) as { wallet?: unknown };
-    return typeof data.wallet === "string" ? data.wallet : null;
+    const data = (await res.json()) as { code?: unknown; wallet?: unknown; shareBps?: unknown };
+    // Only trust an answer about the code we asked for: a cached answer for
+    // another code would send the referral share to the wrong wallet.
+    if (data.code !== code || typeof data.wallet !== "string") return null;
+    return { wallet: data.wallet, shareBps: clampShareBps(data.shareBps) };
   } catch {
     return null;
   }
