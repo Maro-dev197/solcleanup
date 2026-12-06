@@ -33,7 +33,7 @@ async function main() {
   }
   console.log("batches (estimate):", makeBatches(pick).map((b) => b.accounts.length));
   const referrer = process.argv[4];
-  const plan = await planClose(connection, owner, pick, undefined, referrer);
+  const plan = await planClose(connection, owner, pick, undefined, referrer ? { wallet: referrer, shareBps: Number(process.argv[5] ?? 2500) } : undefined);
   for (const b of plan.batches) {
     console.log(`tx ${b.index + 1}: ${b.accounts.length} accts, ${b.instructionCount} ix, rent ${formatSol(b.rentLamports, 6)}, fee ${formatSol(b.feeLamports, 6)} (referrer ${formatSol(b.referralLamports, 6)}), CU ${b.computeUnitLimit}, sim: ${b.simulationError ?? "ok"}`);
   }
