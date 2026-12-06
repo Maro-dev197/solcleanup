@@ -9,7 +9,7 @@
  *      reward account, pump.fun's close_user_volume_accumulator
  *      (owner = user, destination = user; at most 22 slots, a burn costs 3)
  *   4. SystemProgram.transfer → FEE_WALLET (floor(rent × FEE_BPS / 10 000))
- *      With a referrer, the same fee is split: referralShareBps(referrer) of it goes
+ *      With a referrer, the same fee is split: the referrer's share (basis points of the fee) goes
  *      to the referrer in a second transfer. The user pays the same total.
  *
  * The fee settles atomically with the closes: if the transaction fails,
@@ -34,9 +34,9 @@ import {
   CU_PADDING_PER_CLOSE,
   CU_PADDING_RATIO,
   CU_SIMULATION_LIMIT,
+  clampShareBps,
   FEE_BPS,
   FEE_WALLET,
-  referralShareBps,
   LAMPORTS_PER_SIGNATURE,
   MAX_CLOSES_PER_TX,
   PRIORITY_FEE_MAX,
@@ -61,18 +61,25 @@ export interface Batch {
   feeLamports: number;
   /** Referrer wallet receiving part of the fee, if any. */
   referrer?: string;
+  /** The referrer's share of the fee, in basis points (from their code, capped). */
+  referralBps: number;
   /** Part of feeLamports that goes to the referrer. */
   referralLamports: number;
 }
 
 /** The referrer's cut of a fee, rounded down to the lamport. */
-export const referralFor = (feeLamports: number, referrer?: string): number =>
-  Math.floor((feeLamports * referralShareBps(referrer)) / 10_000);
+export const referralFor = (feeLamports: number, bps: number): number => Math.floor((feeLamports * clampShareBps(bps)) / 10_000);
+
+/** Who referred this claim and at what rate. */
+export interface Referral {
+  wallet: string;
+  shareBps: number;
+}
 
 /** Recompute fee and referral for a given rent, keeping the batch's referrer. */
 function withRent(b: Batch, rent: number, referrer: string | undefined = b.referrer): Batch {
   const fee = feeFor(rent);
-  return { ...b, rentLamports: rent, feeLamports: fee, referrer, referralLamports: referrer ? referralFor(fee, referrer) : 0 };
+  return { ...b, rentLamports: rent, feeLamports: fee, referrer, referralLamports: referrer ? referralFor(fee, b.referralBps) : 0 };
 }
 
 export interface SimulatedBatch extends Batch {
@@ -146,13 +153,17 @@ const txByteBudget = (slice: ScannedAccount[]): number =>
   Math.max(TX_BYTES_HEADROOM, WALLET_GUARD_BASE_BYTES + WALLET_GUARD_BYTES_PER_CLOSE * rentSources(slice).length);
 const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
 
-const toBatch = (slice: ScannedAccount[], index: number, referrer?: string): Batch =>
-  withRent({ index, accounts: slice, rentLamports: 0, feeLamports: 0, referralLamports: 0 }, slice.reduce((sum, a) => sum + a.lamports, 0), referrer);
+const toBatch = (slice: ScannedAccount[], index: number, referral?: Referral): Batch =>
+  withRent(
+    { index, accounts: slice, rentLamports: 0, feeLamports: 0, referralLamports: 0, referralBps: referral ? clampShareBps(referral.shareBps) : 0 },
+    slice.reduce((sum, a) => sum + a.lamports, 0),
+    referral?.wallet,
+  );
 
 /** Serialized size of a batch's transaction, or Infinity if it can't be built yet (e.g. cNFT proof not fetched). */
-function txSize(owner: PublicKey, slice: ScannedAccount[], referrer?: string): number {
+function txSize(owner: PublicKey, slice: ScannedAccount[], referral?: Referral): number {
   try {
-    const ixs = buildInstructions(owner, toBatch(slice, 0, referrer), 1_400_000, PRIORITY_FEE_MAX);
+    const ixs = buildInstructions(owner, toBatch(slice, 0, referral), 1_400_000, PRIORITY_FEE_MAX);
     return compile(owner, ixs, DUMMY_BLOCKHASH).serialize().length;
   } catch {
     return Number.POSITIVE_INFINITY;
@@ -166,7 +177,7 @@ function txSize(owner: PublicKey, slice: ScannedAccount[], referrer?: string): n
  * its own still goes alone).
  * Without an owner (UI estimates) only the slot cap applies.
  */
-export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, referrer?: string): Batch[] {
+export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, referral?: Referral): Batch[] {
   const closable = accounts.filter((a) => a.closable);
   const groups: ScannedAccount[][] = [];
   let current: ScannedAccount[] = [];
@@ -174,7 +185,7 @@ export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, refer
   for (const a of closable) {
     const tooMany = used + slotCost(a) > MAX_CLOSES_PER_TX;
     const next = [...current, a];
-    const tooBig = owner !== undefined && current.length > 0 && txSize(owner, next, referrer) > txByteBudget(next);
+    const tooBig = owner !== undefined && current.length > 0 && txSize(owner, next, referral) > txByteBudget(next);
     if ((tooMany || tooBig) && current.length > 0) {
       groups.push(current);
       current = [];
@@ -184,7 +195,7 @@ export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, refer
     used += slotCost(a);
   }
   if (current.length > 0) groups.push(current);
-  return groups.map((g, i) => toBatch(g, i, referrer));
+  return groups.map((g, i) => toBatch(g, i, referral));
 }
 
 /** Number of burn instructions in a batch. */
@@ -364,10 +375,11 @@ export async function planClose(
   owner: PublicKey,
   accounts: ScannedAccount[],
   onProgress?: (done: number, total: number) => void,
-  referrerWallet?: string,
+  referredBy?: Referral,
 ): Promise<Plan> {
-  // Never let a wallet refer itself.
-  const referrer = referrerWallet && referrerWallet !== owner.toBase58() ? referrerWallet : undefined;
+  // Never let a wallet refer itself; a 0% rate means no referral transfer at all.
+  const referral = referredBy && referredBy.wallet !== owner.toBase58() && clampShareBps(referredBy.shareBps) > 0 ? referredBy : undefined;
+  const referrer = referral?.wallet;
   // cNFTs need a fresh Merkle proof before their transaction can be built or sized.
   const prepared: ScannedAccount[] = [];
   for (const a of accounts) {
@@ -378,7 +390,7 @@ export async function planClose(
       prepared.push(a);
     }
   }
-  const batches = makeBatches(prepared, owner, referrer);
+  const batches = makeBatches(prepared, owner, referral);
   const writable = batches.flatMap((b) => b.accounts.map((a) => new PublicKey(a.address)));
   const priority = await estimatePriorityFee(connection, writable);
   const [{ blockhash }, feeWalletLamports, rentMinimum, referrerLamports] = await Promise.all([
