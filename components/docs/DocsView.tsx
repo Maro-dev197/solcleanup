@@ -297,6 +297,7 @@ n  System         transfer              your wallet → fee wallet`}
                 "RPC requests for your accounts go to the configured Solana RPC.",
                 "Price and token-name lookups send only public mint addresses to Jupiter, never your wallet address.",
                 "No analytics on wallet contents and no storage of what you hold.",
+                "Completed claims are copied from the fee wallet's public history on Solana: the transaction, the wallet that claimed, the SOL returned, the fee and the number of accounts closed. This is the same data anyone can see on Solscan; it's kept to run the service's stats.",
                 "Each page view is counted anonymously: only the page section and the country and city your connection comes from. No IP address, no cookie, no wallet. Browsers with Do Not Track or Global Privacy Control on are not counted.",
                 "Requests that look like attacks (SQL injection, scans for hidden files, fake claims) are logged with their IP address for 30 days so they can be blocked.",
               ].map((t) => (
