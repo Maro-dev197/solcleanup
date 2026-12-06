@@ -1,7 +1,7 @@
 /**
  * Referral codes.
- *   GET  ?code=abc123     → { code, wallet }            (used before a claim to route the referrer's share)
- *   GET  ?wallet=<addr>   → { code, claims, earnedLamports } | { code: null }
+ *   GET  ?code=abc123     → { code, wallet, shareBps }  (used before a claim to route the referrer's share)
+ *   GET  ?wallet=<addr>   → { code, wallet, shareBps, claims, earnedLamports } | { code: null, wallet, shareBps }
  *   POST { wallet }       → { code }                    (creates the wallet's code once; idempotent)
  *
  * A code only ever pays the wallet it was created for, so creating one needs
@@ -13,13 +13,19 @@ import { ed25519 } from "@noble/curves/ed25519";
 import { db } from "@/lib/server/db";
 import { LIMITS, rateLimit } from "@/lib/server/rateLimit";
 import { logSecurityEvent } from "@/lib/server/security";
-import { REFERRAL_CODE_RE, referralCodeMessage } from "@/lib/config";
+import { REFERRAL_CODE_RE, REFERRAL_RESERVED, REFERRAL_SHARE_BPS, clampShareBps, referralCodeMessage } from "@/lib/config";
 import { SITE_URL } from "@/lib/site";
 
-/** Codes nobody may claim, so no one can pose as the service. */
-const RESERVED = new Set(["solcleanup", "sol-cleanup", "admin", "support", "official", "team", "help", "rewards", "referral"]);
 
-const notConfigured = () => NextResponse.json({ error: "Referrals aren't set up on this server yet" }, { status: 503 });
+/**
+ * Never cache these answers. Netlify's CDN cache key ignores query strings
+ * unless told otherwise, so a cached ?code=sei answer was once served for
+ * ?wallet=<someone else> and for other codes, which could have pointed a
+ * claim's referral share at the wrong wallet.
+ */
+const NO_CACHE = { "cache-control": "no-store", "netlify-cdn-cache-control": "no-store", "netlify-vary": "query" };
+const json = (data: unknown, status = 200) => NextResponse.json(data, { status, headers: NO_CACHE });
+const notConfigured = () => json({ error: "Referrals aren't set up on this server yet" }, 503);
 
 function validWallet(w: unknown): string | null {
   if (typeof w !== "string" || w.length < 32 || w.length > 44) return null;
@@ -48,21 +54,21 @@ export async function GET(req: Request) {
   const wallet = url.searchParams.get("wallet");
 
   if (code !== null) {
-    if (!REFERRAL_CODE_RE.test(code)) return NextResponse.json({ error: "Invalid code" }, { status: 400 });
-    const { data, error } = await client.from("referrers").select("code, wallet").eq("code", code).maybeSingle();
-    if (error) return NextResponse.json({ error: "Lookup failed" }, { status: 500 });
-    if (!data) return NextResponse.json({ error: "Unknown code" }, { status: 404 });
-    return NextResponse.json(data, { headers: { "cache-control": "public, max-age=300" } });
+    if (!REFERRAL_CODE_RE.test(code)) return json({ error: "Invalid code" }, 400);
+    const { data, error } = await client.from("referrers").select("code, wallet, share_bps").eq("code", code).maybeSingle();
+    if (error) return json({ error: "Lookup failed" }, 500);
+    if (!data) return json({ error: "Unknown code" }, 404);
+    return json({ code: data.code, wallet: data.wallet, shareBps: clampShareBps(data.share_bps) });
   }
 
   const w = validWallet(wallet);
-  if (!w) return NextResponse.json({ error: "Invalid wallet" }, { status: 400 });
-  const { data, error } = await client.from("referrers").select("code").eq("wallet", w).maybeSingle();
-  if (error) return NextResponse.json({ error: "Lookup failed" }, { status: 500 });
-  if (!data) return NextResponse.json({ code: null });
+  if (!w) return json({ error: "Invalid wallet" }, 400);
+  const { data, error } = await client.from("referrers").select("code, share_bps").eq("wallet", w).maybeSingle();
+  if (error) return json({ error: "Lookup failed" }, 500);
+  if (!data) return json({ code: null, wallet: w, shareBps: REFERRAL_SHARE_BPS });
   const stats = await client.rpc("referral_stats", { p_code: data.code });
   const row = Array.isArray(stats.data) ? (stats.data[0] as { claims: number; earned_lamports: number } | undefined) : undefined;
-  return NextResponse.json({ code: data.code, claims: Number(row?.claims ?? 0), earnedLamports: Number(row?.earned_lamports ?? 0) });
+  return json({ code: data.code, wallet: w, shareBps: clampShareBps(data.share_bps), claims: Number(row?.claims ?? 0), earnedLamports: Number(row?.earned_lamports ?? 0) });
 }
 
 export async function POST(req: Request) {
@@ -120,7 +126,7 @@ export async function PUT(req: Request) {
   if (!REFERRAL_CODE_RE.test(code)) {
     return NextResponse.json({ error: "Use 3–16 characters: letters, numbers, - or _" }, { status: 400 });
   }
-  if (RESERVED.has(code)) return NextResponse.json({ error: "That code is reserved" }, { status: 409 });
+  if (REFERRAL_RESERVED.has(code)) return NextResponse.json({ error: "That code is reserved" }, { status: 409 });
   if (!Number.isFinite(issuedAt) || Math.abs(Date.now() - issuedAt) > 10 * 60 * 1000) {
     return NextResponse.json({ error: "Signature expired, try again" }, { status: 401 });
   }
