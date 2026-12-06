@@ -158,6 +158,9 @@ export const notFound = () => adminJson({ error: "Not found" }, 404);
 export function requireAdmin(req: Request): { wallet: string } | { response: NextResponse } {
   // Anyone without a valid session gets the same 404 as a page that doesn't exist.
   if (!adminEnabled()) return { response: notFound() };
+  // Session first, so a stranger's POST gets the same 404 as a GET (a 403 would reveal the route).
+  const wallet = sessionWallet(req);
+  if (!wallet) return { response: notFound() };
   if (req.method !== "GET") {
     const origin = req.headers.get("origin");
     let originHost = "";
@@ -168,7 +171,5 @@ export function requireAdmin(req: Request): { wallet: string } | { response: Nex
     }
     if (originHost !== expectedHost(req)) return { response: adminJson({ error: "Bad origin" }, 403) };
   }
-  const wallet = sessionWallet(req);
-  if (!wallet) return { response: notFound() };
   return { wallet };
 }
