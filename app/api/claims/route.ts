@@ -12,10 +12,14 @@ import { Connection, type ParsedInstruction, type PartiallyDecodedInstruction } 
 import { db, serverRpcUrl } from "@/lib/server/db";
 import { LIMITS, rateLimit } from "@/lib/server/rateLimit";
 import { logSecurityEvent } from "@/lib/server/security";
-import { FEE_WALLET, REFERRAL_CODE_RE, REFERRAL_SHARE_BPS, REFERRAL_SHARE_OVERRIDES } from "@/lib/config";
+import { FEE_WALLET, REFERRAL_CODE_RE, REFERRAL_SHARE_MAX_BPS } from "@/lib/config";
 
-/** Largest share of the fee any referrer is paid, in basis points. */
-const MAX_SHARE_BPS = Math.max(REFERRAL_SHARE_BPS, ...Object.values(REFERRAL_SHARE_OVERRIDES));
+/**
+ * Largest share of the fee any referrer can be paid, in basis points. The cap,
+ * not the referrer's current rate: the admin may change a rate between the
+ * moment a claim is built and the moment it is reported.
+ */
+const MAX_SHARE_BPS = REFERRAL_SHARE_MAX_BPS;
 
 const SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,100}$/;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
