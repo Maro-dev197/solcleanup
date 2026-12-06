@@ -16,19 +16,19 @@ export const FEE_BPS = 350; // 3.5% — single source of truth, easy to change
  */
 export const REFERRAL_SHARE_BPS = 2500;
 /**
- * Partner wallets with a custom share of the fee (basis points of the fee).
- * The user still pays the same 3.5%; only the split between the fee wallet and
- * the referrer changes. 4000 = 40% of the fee = 1.4% of the rent.
+ * Highest share the admin panel may give a referrer (approved 2026-12-06):
+ * 5000 = 50% of the fee, so SolCleanup always keeps at least half. Each
+ * referrer's own rate lives in the database (referrers.share_bps) and is
+ * returned with their code; partners "flips" and "sei" are at 4000 (40%).
  */
-export const REFERRAL_SHARE_OVERRIDES: Readonly<Record<string, number>> = {
-  "38u6NGpSwadrD8VVtFo9LiDdqj4Mt9xmz4Kbt2kSWEuE": 4000,
-  "BAr68J6AojVHar4hJXgaLM25HRKHN96DAJCDwPYpgCGP": 4000,
-};
-/** The referral share for a given referrer wallet, in basis points of the fee. */
-export const referralShareBps = (wallet?: string | null): number =>
-  (wallet && REFERRAL_SHARE_OVERRIDES[wallet]) || REFERRAL_SHARE_BPS;
+export const REFERRAL_SHARE_MAX_BPS = 5000;
+/** A referrer rate from the server, made safe: a whole number between 0 and the cap. */
+export const clampShareBps = (bps: unknown): number =>
+  typeof bps === "number" && Number.isFinite(bps) ? Math.max(0, Math.min(REFERRAL_SHARE_MAX_BPS, Math.floor(bps))) : REFERRAL_SHARE_BPS;
 /** Referral codes: 3–16 lowercase letters, digits, "_" or "-". Users may pick their own. */
 export const REFERRAL_CODE_RE = /^[a-z0-9_-]{3,16}$/;
+/** Codes nobody may claim, so no one can pose as the service. */
+export const REFERRAL_RESERVED: ReadonlySet<string> = new Set(["solcleanup", "sol-cleanup", "admin", "support", "official", "team", "help", "rewards", "referral"]);
 /**
  * Message a wallet signs to change its referral code (checked server-side,
  * valid 10 minutes). It names the site's domain, so a signature collected by
