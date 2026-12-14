@@ -3,8 +3,8 @@
 /**
  * Transparent at the top; blurred with a hairline after 40px of scroll.
  * Desktop: a centred GooeyNav whose active pill follows the page (and, on the
- * landing page, the section in view). Below lg the links collapse into a
- * menu button (no hover-only affordances).
+ * landing page, the section in view). Phones (below md) get an app-style
+ * tab bar at the bottom (MobileTabBar); md to xl keep a menu button.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
@@ -19,6 +19,7 @@ import { DISCORD_URL, X_URL } from "@/lib/config";
 import { DiscordIcon, XIcon } from "@/components/ui/SocialIcons";
 import { useTheme } from "@/lib/theme";
 import { useIsAdmin } from "@/lib/useIsAdmin";
+import { MobileTabBar } from "./MobileTabBar";
 
 /** One page per topic; the pill marks the page you are on. */
 /** Shown only while a wallet is connected. */
@@ -140,6 +141,8 @@ export function Nav() {
   );
 
   return (
+    <>
+    <MobileTabBar connected={!!publicKey} admin={isAdmin} />
     <header
       className={`fixed inset-x-0 top-0 z-40 border-b transition-[background-color,border-color,backdrop-filter] duration-300 ${
         open
@@ -179,7 +182,7 @@ export function Nav() {
             onChange={onChange}
             theme={theme}
             color={theme === "dark" ? "#F3F1EA" : "#14161B"}
-            activeTextColor={theme === "dark" ? "#0E1014" : "#F7F5EF"}
+            activeTextColor={theme === "dark" ? "#050505" : "#F7F5EF"}
             particleCount={12}
             spread={40}
             animationTime={560}
@@ -207,7 +210,7 @@ export function Nav() {
           <ConnectButton size="sm" compact menu className="rounded-full!" />
           <button
             type="button"
-            className="inline-flex size-10 items-center justify-center rounded-lg text-mid hover:text-hi xl:hidden"
+            className="hidden size-10 items-center justify-center rounded-lg text-mid hover:text-hi md:inline-flex xl:hidden"
             aria-expanded={open}
             aria-controls="mobile-menu"
             aria-label={open ? "Close menu" : "Open menu"}
@@ -227,7 +230,7 @@ export function Nav() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: 0.2 }}
-            className="border-t border-line px-6 py-2 xl:hidden"
+            className="hidden border-t border-line px-6 py-2 md:block xl:hidden"
           >
             <ul>
               {[...pages, ...SOCIAL.map(({ label, href }) => ({ label, href }))].map((l) => {
@@ -251,5 +254,6 @@ export function Nav() {
         )}
       </AnimatePresence>
     </header>
+    </>
   );
 }
