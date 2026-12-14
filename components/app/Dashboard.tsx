@@ -374,7 +374,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 120, opacity: 0 }}
             transition={{ type: "spring", stiffness: 260, damping: 30 }}
-            className="fixed inset-x-0 bottom-0 z-40 px-4 pb-[max(16px,env(safe-area-inset-bottom))]"
+            className="fixed inset-x-0 bottom-[var(--tabbar-space)] z-40 px-4 pb-[max(16px,env(safe-area-inset-bottom))] max-md:pb-2"
           >
             <div className="mx-auto flex max-w-[960px] flex-col gap-3 rounded-3xl border border-line bg-[var(--frame)] p-3 shadow-[inset_0_1px_0_var(--frame-highlight),0_24px_48px_-20px_rgb(var(--shadow-ink)/0.45)] backdrop-blur-xl sm:flex-row sm:items-center sm:gap-6 sm:pl-6">
               <div className="min-w-0 flex-1" aria-live="polite">
