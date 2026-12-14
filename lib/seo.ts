@@ -24,7 +24,8 @@ export function pageMetadata({ title, description, path, absoluteTitle = false, 
   const full = absoluteTitle ? title : `${title} · ${SITE_NAME}`;
   // Setting openGraph replaces the layout's, so the site image is named again here.
   // Routes with their own opengraph-image file pass ownImage so theirs is used.
-  const image = { url: "/opengraph-image", width: 1200, height: 630, alt: `${SITE_NAME}: reclaim the SOL locked in empty token accounts` };
+  // The cover is a static file (app/opengraph-image.jpg); bump ?v= when it changes so Discord/X refetch it.
+  const image = { url: "/opengraph-image.jpg?v=3", width: 1200, height: 630, alt: `${SITE_NAME}: reclaim the SOL locked in empty token accounts` };
   return {
     title: absoluteTitle ? { absolute: title } : title,
     description,
