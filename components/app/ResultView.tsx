@@ -6,11 +6,12 @@
  * Only what landed in the wallet is shown; every transaction links to Solscan.
  */
 import { motion, useReducedMotion } from "framer-motion";
-import { ArrowUpRight, Check, ExternalLink, LineChart, RotateCw, X } from "lucide-react";
+import { Check, ExternalLink, LineChart, RotateCw, X } from "lucide-react";
 import Link from "next/link";
 import { useMemo } from "react";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { Button, buttonClass } from "@/components/ui/Button";
+import { ShareCard } from "@/components/ui/ShareCard";
 import { solscanTx } from "@/lib/config";
 import { formatSol, formatUsd, plural, shortAddress } from "@/lib/format";
 import type { BatchOutcome, Plan } from "@/lib/close";
@@ -104,9 +105,6 @@ export function ResultView({
   const closed = ok.reduce((s, o) => s + o.accounts, 0);
   const allFailed = ok.length === 0;
   const sol = (n: number) => formatSol(n);
-  const shareText = encodeURIComponent(`I just reclaimed ${formatSol(net)} SOL from empty token accounts with SolCleanup 🧹`);
-  // Same value on server and client, so the link never causes a hydration mismatch.
-  const shareUrl = encodeURIComponent(process.env.NEXT_PUBLIC_SITE_URL ?? "https://solcleanup.xyz");
 
   return (
     <section
@@ -227,15 +225,7 @@ export function ResultView({
                 <LineChart size={16} strokeWidth={1.5} aria-hidden />
                 View portfolio
               </Link>
-              <a
-                href={`https://x.com/intent/post?text=${shareText}&url=${shareUrl}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={buttonClass("primary", "md")}
-              >
-                Share on X
-                <ArrowUpRight size={16} strokeWidth={1.75} aria-hidden />
-              </a>
+              <ShareCard lamports={net} count={ok.length} />
             </>
           )}
         </motion.div>
