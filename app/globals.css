@@ -31,16 +31,22 @@
   --shadow-ink: 20 22 27;
   --on-accent: #14161b; /* type on cornflower fills, both themes */
   --wordmark: rgb(20 22 27 / 0.07);
+  --wordmark-top: rgb(20 22 27 / 0.025);
+  --wordmark-bottom: rgb(20 22 27 / 0.085);
+  --lens-track: rgb(20 22 27 / 0.055); /* LensTabs */
+  --lens-pill: #ffffff;
+  --lens-glass: radial-gradient(120% 90% at 50% 115%, rgb(255 255 255 / 0.75), transparent 60%), linear-gradient(to bottom, #d9d7d2, #e8e6e1);
+  --lens-rim: rgb(255 255 255 / 0.95);
+  --knob-face: radial-gradient(circle at 50% 28%, #ffffff 0%, #f7f5f0 55%, #e4e0d7 100%); /* SlideToConfirm */
+  /* Liquid glass cards: translucent fill, a specular sheen, a bright top rim. */
+  --glass-fill: rgb(253 252 249 / 0.58);
+  --glass-sheen: linear-gradient(145deg, rgb(255 255 255 / 0.75) 0%, rgb(255 255 255 / 0.12) 38%, rgb(255 255 255 / 0) 60%, rgb(255 255 255 / 0.25) 100%);
+  --glass-rim: rgb(255 255 255 / 0.95);
+  --glass-edge: rgb(20 22 27 / 0.07);
+  --glass-glow: rgb(255 255 255 / 0.6);
+  --ambient: radial-gradient(60vw 50vh at 8% 0%, rgb(100 149 237 / 0.12), transparent 70%), radial-gradient(50vw 45vh at 100% 40%, rgb(227 166 74 / 0.08), transparent 70%), radial-gradient(55vw 50vh at 30% 100%, rgb(100 149 237 / 0.07), transparent 70%);
   --chart-bar: #4a78d6; /* validated: 3:1+ on raised paper */
 
-  /* Frosted-glass stage (How it works). */
-  --glass-field: linear-gradient(155deg, #eef3fd 0%, #a9c3f5 48%, #6495ed 100%);
-  --glass-blob-a: #2f5ec4;
-  --glass-blob-b: #ffffff;
-  --glass-fill: rgb(255 255 255 / 0.55);
-  --glass-edge: rgb(255 255 255 / 0.7);
-  --glass-line: rgb(255 255 255 / 0.55);
-  --glass-meta: #4a5163;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   color-scheme: light;
@@ -48,15 +54,15 @@
 
 /* Ink night: same ink and cornflower, inverted onto a near-black paper. */
 :root[data-theme="dark"] {
-  --bg-base: #0e1014;
-  --bg-raised: #15181e;
-  --bg-overlay: #1c2027;
-  --border: #252a33;
-  --border-hover: #363c47;
+  --bg-base: #050505;
+  --bg-raised: #111111;
+  --bg-overlay: #1b1b1b;
+  --border: #262626;
+  --border-hover: #3a3a3a;
   --text-hi: #f3f1ea;
-  --text-mid: #b3b8c3;
-  --text-meta: #8b919e; /* 6.2:1 on base */
-  --text-low: #4f5562;
+  --text-mid: #b8b8b8;
+  --text-meta: #8f8f8f; /* 6.6:1 on base */
+  --text-low: #525252;
   --accent: #6495ed;
   --accent-ink: #8fb1f4; /* 8.4:1 on base */
   --accent-dim: #7a9ff0;
@@ -65,21 +71,27 @@
   --valuable: #4fd39a;
   --danger: #f07a64;
 
-  --frame: rgb(21 24 30 / 0.78);
+  --frame: rgb(18 18 18 / 0.72);
   --frame-edge: rgb(255 255 255 / 0.08);
   --frame-highlight: rgb(255 255 255 / 0.06);
-  --frame-solid: rgb(14 16 20 / 0.96);
+  --frame-solid: rgb(5 5 5 / 0.96);
   --shadow-ink: 0 0 0;
   --wordmark: rgb(243 241 234 / 0.05);
+  --wordmark-top: rgb(243 241 234 / 0.02);
+  --wordmark-bottom: rgb(243 241 234 / 0.075);
+  --lens-track: rgb(243 241 234 / 0.06);
+  --lens-pill: #2e2e2e;
+  --lens-glass: radial-gradient(120% 90% at 50% 115%, rgb(255 255 255 / 0.1), transparent 60%), linear-gradient(to bottom, #262626, #323232);
+  --lens-rim: rgb(255 255 255 / 0.22);
+  --knob-face: radial-gradient(circle at 50% 28%, #4d4d4d 0%, #383838 60%, #2b2b2b 100%);
+  --glass-fill: rgb(22 22 22 / 0.5);
+  --glass-sheen: linear-gradient(145deg, rgb(255 255 255 / 0.09) 0%, rgb(255 255 255 / 0.02) 38%, rgb(255 255 255 / 0) 60%, rgb(255 255 255 / 0.04) 100%);
+  --glass-rim: rgb(255 255 255 / 0.14);
+  --glass-edge: rgb(255 255 255 / 0.07);
+  --glass-glow: rgb(255 255 255 / 0.06);
+  --ambient: radial-gradient(60vw 50vh at 8% 0%, rgb(255 255 255 / 0.045), transparent 70%), radial-gradient(50vw 45vh at 100% 45%, rgb(255 255 255 / 0.03), transparent 70%);
   --chart-bar: #5b88e6; /* validated: L 0.48–0.67 band, 3:1+ on raised ink */
 
-  --glass-field: linear-gradient(155deg, #121826 0%, #1d3263 52%, #3a64c0 100%);
-  --glass-blob-a: #6495ed;
-  --glass-blob-b: #0e1014;
-  --glass-fill: rgb(14 16 20 / 0.5);
-  --glass-edge: rgb(255 255 255 / 0.12);
-  --glass-line: rgb(255 255 255 / 0.08);
-  --glass-meta: #a3a9b6;
 
   color-scheme: dark;
 }
@@ -143,7 +155,7 @@ html {
 }
 
 body {
-  background: var(--bg-base);
+  background: transparent;
   color: var(--text-hi);
   font-family: var(--font-sans);
   font-size: 16px;
@@ -175,6 +187,10 @@ html.lenis body {
   outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
   border-radius: 6px;
+}
+/* Fields whose wrapper shows focus (focus-within glow) opt out of the inner outline. */
+[data-field-focus]:focus-visible {
+  outline: none;
 }
 
 .tnum {
@@ -367,5 +383,146 @@ dd {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Theme sweep (lib/themeSweep.ts). The old page sits on top as a snapshot and
+ * is uncovered from the top down by a soft mask; the colour band is its own
+ * group above both. JS drives every animation, so the UA ones are switched off.
+ * ------------------------------------------------------------------------- */
+html[data-sweep]::view-transition {
+  pointer-events: none;
+}
+html[data-sweep]::view-transition-old(root),
+html[data-sweep]::view-transition-new(root),
+html[data-sweep]::view-transition-group(theme-sweep-0),
+html[data-sweep]::view-transition-group(theme-sweep-1),
+html[data-sweep]::view-transition-group(theme-sweep-2),
+html[data-sweep]::view-transition-new(theme-sweep-0),
+html[data-sweep]::view-transition-new(theme-sweep-1),
+html[data-sweep]::view-transition-new(theme-sweep-2) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+html[data-sweep]::view-transition-image-pair(root) {
+  isolation: auto;
+}
+html[data-sweep]::view-transition-old(root) {
+  z-index: 2;
+  /* 300vh tall: clear top half, solid bottom half, 6vh soft step between. */
+  mask-image: linear-gradient(to bottom, transparent calc(50% - 1%), #000 calc(50% + 1%));
+  mask-size: 100% 300vh;
+  mask-repeat: no-repeat;
+  mask-position: 0 -150vh;
+}
+html[data-sweep]::view-transition-new(root) {
+  z-index: 1;
+}
+html[data-sweep]::view-transition-group(theme-sweep-0),
+html[data-sweep]::view-transition-group(theme-sweep-1),
+html[data-sweep]::view-transition-group(theme-sweep-2) {
+  z-index: 3;
+  transform: translateY(-100vh);
+}
+html[data-sweep]::view-transition-new(theme-sweep-0),
+html[data-sweep]::view-transition-new(theme-sweep-1),
+html[data-sweep]::view-transition-new(theme-sweep-2) {
+  opacity: 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Docs opening (components/docs/DocsView.tsx): fifteen example accounts close
+ * one by one and their rent runs along a line into the approval sheet.
+ * ------------------------------------------------------------------------- */
+.docs-sol-dot {
+  offset-rotate: 0deg;
+  opacity: 0;
+  animation-name: docs-sol-dot;
+  animation-timing-function: cubic-bezier(0.45, 0, 0.2, 1);
+  animation-fill-mode: both;
+}
+@keyframes docs-sol-dot {
+  0% { offset-distance: 0%; opacity: 0; }
+  8% { opacity: 1; }
+  90% { opacity: 1; }
+  100% { offset-distance: 100%; opacity: 0; }
+}
+.docs-chip,
+.docs-chip-closed {
+  text-decoration-line: line-through;
+  text-decoration-thickness: 1px;
+}
+.docs-chip {
+  text-decoration-color: transparent;
+  animation: docs-chip-close 420ms var(--ease-out) both;
+}
+.docs-chip-closed {
+  opacity: 0.45;
+  text-decoration-color: var(--text-meta);
+}
+@keyframes docs-chip-close {
+  from { opacity: 1; text-decoration-color: transparent; }
+  to { opacity: 0.45; text-decoration-color: var(--text-meta); }
+}
+.docs-branch {
+  stroke-dasharray: 1;
+  animation: docs-branch-draw 700ms var(--ease-out) both;
+}
+@keyframes docs-branch-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+.docs-branch-label {
+  animation: docs-branch-label 400ms var(--ease-out) 450ms both;
+}
+@keyframes docs-branch-label {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* -------------------------------------------------------------------------
+ * Liquid glass. A soft ambient light sits fixed behind the page, and every
+ * card (any rounded-2xl / rounded-3xl surface on bg-raised, or .glass) is a
+ * pane of glass over it: translucent fill, background blur, a specular sheen
+ * from the top left, a bright top rim and a faint inner glow at the bottom.
+ * Borders, padding and hover borders stay as each card sets them.
+ * ----------------------------------------------------------------------- */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--ambient);
+}
+
+@layer utilities {
+  :is(.rounded-2xl, .rounded-3xl).bg-raised,
+  .glass {
+    background-color: var(--glass-fill);
+    background-image: var(--glass-sheen);
+    -webkit-backdrop-filter: blur(22px) saturate(1.7);
+    backdrop-filter: blur(22px) saturate(1.7);
+    box-shadow:
+      inset 0 1px 0 var(--glass-rim),
+      inset 0 0 0 1px var(--glass-edge),
+      inset 0 -14px 28px -22px var(--glass-glow),
+      0 24px 56px -32px rgb(var(--shadow-ink) / 0.4),
+      0 2px 6px -2px rgb(var(--shadow-ink) / 0.06);
+  }
+}
+
+/* Phone tab bar (components/site/MobileTabBar.tsx): reserve its height so the
+ * footer and fixed bars (the claim bar) sit above it. 0 from md up. */
+:root {
+  --tabbar-space: 0px;
+}
+@media (max-width: 767.98px) {
+  :root {
+    --tabbar-space: calc(72px + max(10px, env(safe-area-inset-bottom)));
+  }
+  body {
+    padding-bottom: var(--tabbar-space);
   }
 }
