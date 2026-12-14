@@ -274,10 +274,11 @@ export function RewardsView() {
                 <label htmlFor="ref-code" className="text-14 text-hi">
                   {code ? "Choose a new code" : "Choose your code"}
                 </label>
-                <div className="mt-2 flex h-12 items-center rounded-xl border border-line bg-base pl-4 focus-within:border-line-hover">
+                <div className="mt-2 flex h-12 items-center rounded-xl border border-line bg-base pl-4 transition-[border-color,box-shadow] duration-200 focus-within:border-accent focus-within:shadow-[0_0_0_4px_rgb(100_149_237/0.18)]">
                   <span className="shrink-0 font-mono text-12 text-meta">?ref=</span>
                   <input
                     id="ref-code"
+                    data-field-focus
                     value={draft}
                     onChange={(e) => setDraft(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 16))}
                     placeholder="yourname"
@@ -312,13 +313,17 @@ export function RewardsView() {
             ) : (
               <motion.div key="link" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.25, ease }} className="mt-6">
                 <p className="text-14 text-hi">Referral link</p>
-                <div className="mt-2 flex h-12 items-center gap-2 rounded-xl border border-line bg-base pl-4 pr-1.5">
+                <div className="mt-2 flex h-12 items-center gap-2 rounded-xl border border-line bg-base pl-4 pr-1.5 transition-[border-color,box-shadow] duration-200 focus-within:border-accent focus-within:shadow-[0_0_0_4px_rgb(100_149_237/0.18)]">
                   <input
                     readOnly
-                    value={link || (wallet ? "" : "Connect to see your link")}
+                    value={link}
+                    placeholder={wallet ? "" : "Connect to see your link"}
                     aria-label="Your referral link"
-                    onFocus={(e) => e.currentTarget.select()}
-                    className="h-full min-w-0 flex-1 bg-transparent font-mono text-14 text-hi outline-none"
+                    data-field-focus
+                    tabIndex={link ? 0 : -1}
+                    onFocus={(e) => link && e.currentTarget.select()}
+                    onMouseDown={(e) => !link && e.preventDefault()}
+                    className="h-full min-w-0 flex-1 bg-transparent font-mono text-14 text-hi outline-none selection:bg-[rgb(100_149_237/0.25)] placeholder:text-meta"
                   />
                   <button
                     type="button"
