@@ -45,31 +45,40 @@ export function Hero() {
 
   return (
     <section className="relative flex min-h-[100svh] flex-col overflow-hidden" aria-labelledby="hero-title">
-      <motion.div aria-hidden className="pointer-events-none absolute inset-0" style={{ y: parallax }}>
-        {showField && (
-          <GradientASCII
-            key={dark ? "dark" : "light"}
-            lightMode={!dark}
-            colors={dark ? HERO_COLORS_DARK : HERO_COLORS}
-            shape="rise"
-            characters=" .:-=+xX0#"
-            cellSize={16}
-            density={0.75}
-            glyphOpacity={0.7}
-            gradientOpacity={0.55}
-            glow={0.15}
-            flicker={0.2}
-            softness={0.6}
-            flow={0.5}
-            speed={0.8}
-            grain={0.04}
-            scrambleRadius={0.08}
-            clickEffect="wave"
-          />
-        )}
-        {/* Keep the paper calm behind the headline so the type stays crisp. */}
-        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_45%_at_50%_42%,var(--bg-base)_30%,transparent_100%)]" />
-      </motion.div>
+      {/* Static mask: the field drifts inside it (parallax) but its last rows always fade out before the footer, never a hard cut. */}
+      <div aria-hidden className="pointer-events-none absolute inset-0 [mask-image:linear-gradient(to_bottom,black_calc(100%-3rem),transparent)]">
+        <motion.div className="absolute inset-0" style={{ y: parallax }}>
+          {showField && (
+            <GradientASCII
+              key={dark ? "dark" : "light"}
+              lightMode={!dark}
+              colors={dark ? HERO_COLORS_DARK : HERO_COLORS}
+              shape="rise"
+              characters=" .:-=+xX0#"
+              cellSize={16}
+              density={0.75}
+              glyphOpacity={0.7}
+              gradientOpacity={0.55}
+              glow={0.15}
+              flicker={0.2}
+              softness={0.6}
+              flow={0.5}
+              speed={0.8}
+              grain={0.04}
+              scrambleRadius={0.08}
+              clickEffect="wave"
+            />
+          )}
+          {/* Keep the paper calm behind the headline so the type stays crisp. */}
+          <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_45%_at_50%_42%,var(--bg-base)_30%,transparent_100%)]" />
+        </motion.div>
+      </div>
+
+      {/* Soft bottom edge: only the last few rows blur and fade, so the seam with the footer is never a hard line. */}
+      <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-12">
+        <div className="absolute inset-0 backdrop-blur-[3px] [mask-image:linear-gradient(to_bottom,transparent,black_50%)]" />
+        <div className="absolute inset-0 backdrop-blur-[8px] [mask-image:linear-gradient(to_bottom,transparent_40%,black)]" />
+      </div>
 
       <div className="relative mx-auto flex w-full max-w-[1200px] flex-1 flex-col items-center justify-center px-6 pb-24 pt-32 text-center">
         {/* CSS keyframes (not JS) so the headline paints before hydration — keeps LCP fast. */}
