@@ -47,3 +47,6 @@ LAUNCH.md
 tsconfig.tsbuildinfo
 # Brand source files (profile pictures etc.), kept local
 brand/
+
+# reanimate capture evidence
+.reanimate/
