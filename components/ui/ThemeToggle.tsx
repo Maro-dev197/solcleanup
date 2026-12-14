@@ -18,7 +18,10 @@ export function ThemeToggle({ className = "" }: { className?: string }) {
       role="switch"
       aria-checked={dark}
       aria-label="Dark mode"
-      onClick={() => setTheme(dark ? "light" : "dark")}
+      onClick={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        setTheme(dark ? "light" : "dark", { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+      }}
       className={`relative inline-flex h-9 w-16 shrink-0 items-center rounded-full border border-line bg-overlay p-1 transition-colors hover:border-line-hover ${className}`}
     >
       {/* Resting icons on the track */}
