@@ -26,7 +26,7 @@ const HOWTO_JSON_LD = {
     position: i + 1,
     name: s.title,
     text: s.text,
-    url: `${SITE_URL}/how-it-works#how`,
+    url: `${SITE_URL}/how-it-works#${["scan", "review", "sign"][i]}`,
   })),
 };
 
