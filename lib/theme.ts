@@ -7,6 +7,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { THEME_KEY } from "./theme-script";
+import { canSweep, sweepTheme } from "./themeSweep";
 
 export type Theme = "light" | "dark";
 
@@ -24,16 +25,29 @@ export function useTheme(): Theme {
   return useSyncExternalStore(subscribe, read, () => "light");
 }
 
-export function setTheme(next: Theme) {
-  const html = document.documentElement;
-  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (!reduce) html.classList.add("theme-fade");
-  html.dataset.theme = next;
+function apply(next: Theme) {
+  document.documentElement.dataset.theme = next;
   try {
     localStorage.setItem(THEME_KEY, next);
   } catch {
     /* private mode: the choice just won't persist */
   }
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", next === "dark" ? "#0E1014" : "#F7F5EF");
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", next === "dark" ? "#050505" : "#F7F5EF");
+}
+
+/**
+ * Switch theme. With `origin` (the switch's centre, viewport px) and a browser
+ * that has View Transitions, the change runs as the colour sweep; otherwise,
+ * and always under reduced motion, it is a short colour fade.
+ */
+export function setTheme(next: Theme, origin?: { x: number; y: number }) {
+  const html = document.documentElement;
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!reduce && origin && canSweep()) {
+    sweepTheme(next, () => apply(next), origin);
+    return;
+  }
+  if (!reduce) html.classList.add("theme-fade");
+  apply(next);
   if (!reduce) window.setTimeout(() => html.classList.remove("theme-fade"), 400);
 }
