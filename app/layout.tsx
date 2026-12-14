@@ -11,7 +11,7 @@ import "./globals.css";
 
 const SAME_AS = [X_URL, DISCORD_URL, GITHUB_URL].filter((u) => u.startsWith("https://"));
 
-const DEFAULT_TITLE = "SolCleanup — Close empty Solana token accounts and reclaim SOL rent";
+const DEFAULT_TITLE = "SolCleanup · Close empty Solana token accounts and reclaim SOL rent";
 const DEFAULT_DESCRIPTION =
   "Close the empty token accounts in your Solana wallet and get back the SOL rent they hold. Non-custodial, simulated before you sign, fee shown up front.";
 const GOOGLE_VERIFICATION = process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION?.trim();
@@ -67,10 +67,11 @@ const SITE_JSON_LD = [
 export const viewport: Viewport = {
   themeColor: [
     { media: "(prefers-color-scheme: light)", color: "#F7F5EF" },
-    { media: "(prefers-color-scheme: dark)", color: "#0E1014" },
+    { media: "(prefers-color-scheme: dark)", color: "#050505" },
   ],
   width: "device-width",
   initialScale: 1,
+  viewportFit: "cover", // lets the phone tab bar respect the home-indicator safe area
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
