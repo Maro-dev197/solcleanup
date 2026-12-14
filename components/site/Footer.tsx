@@ -4,7 +4,8 @@ import { Logo } from "@/components/ui/Logo";
 import { FooterWordmark } from "./FooterWordmark";
 import { DISCORD_URL, FEE_WALLET, GITHUB_URL, VALUE_THRESHOLD_USD, X_URL, solscanAccount } from "@/lib/config";
 
-export function Footer() {
+/** `seamless` drops the top rule, for pages whose last section already fades into the footer (home). */
+export function Footer({ seamless = false }: { seamless?: boolean } = {}) {
   const social = [
     { label: "GitHub", href: GITHUB_URL },
     { label: "X", href: X_URL },
@@ -12,7 +13,7 @@ export function Footer() {
   ].filter((s) => s.href);
 
   return (
-    <footer className="overflow-hidden border-t border-line">
+    <footer className={`overflow-hidden ${seamless ? "" : "border-t border-line"}`}>
       <div className="mx-auto grid max-w-[1200px] gap-12 px-6 py-16 md:grid-cols-[1fr_auto]">
         <div className="max-w-[560px]">
           <Logo />
