@@ -7,7 +7,7 @@ import { Footer } from "@/components/site/Footer";
 import { Hero } from "@/components/landing/Hero";
 
 export const metadata: Metadata = pageMetadata({
-  title: "SolCleanup — Close empty Solana token accounts and reclaim SOL rent",
+  title: "SolCleanup · Close empty Solana token accounts and reclaim SOL rent",
   absoluteTitle: true,
   description:
     "Close the empty token accounts in your Solana wallet and get back the SOL rent each one holds. Non-custodial, simulated before you sign, fee shown up front.",
@@ -40,7 +40,7 @@ export default function Home() {
       <main id="main">
         <Hero />
       </main>
-      <Footer />
+      <Footer seamless />
     </>
   );
 }
