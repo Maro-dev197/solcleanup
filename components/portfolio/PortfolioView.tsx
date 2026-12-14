@@ -19,6 +19,7 @@ import { formatSol, formatUsd, shortAddress } from "@/lib/format";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { ConnectButton } from "@/components/ui/ConnectButton";
 import { buttonClass } from "@/components/ui/Button";
+import { ShareCard } from "@/components/ui/ShareCard";
 import { LensTabs } from "@/components/ui/LensTabs";
 import { ClaimsChart, type ClaimPoint, type Range } from "./ClaimsChart";
 import { ReclaimCurve } from "./ReclaimCurve";
@@ -120,11 +121,12 @@ export function PortfolioView() {
             )}
           </div>
           {wallet ? (
-            <div className="shrink-0 self-start rounded-full border border-line bg-base py-1.5 pl-2 pr-3.5">
-              <span className="flex items-center gap-2 font-mono text-12 text-mid">
+            <div className="flex flex-wrap items-center gap-3 sm:flex-col sm:items-end">
+              <div className="flex items-center gap-2 rounded-full border border-line bg-base px-3.5 py-1.5 font-mono text-12 text-mid">
                 <span className="size-2 rounded-full bg-accent" aria-hidden />
                 {shortAddress(wallet, 6)}
-              </span>
+              </div>
+              {load.s === "ready" && <ShareCard portfolio lamports={totals.received} count={totals.count} />}
             </div>
           ) : (
             <ConnectButton variant="primary" size="lg" />
