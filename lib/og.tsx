@@ -6,7 +6,6 @@ import { ImageResponse } from "next/og";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ReactNode } from "react";
-import { FEE_PERCENT_LABEL } from "./config";
 
 export const OG_SIZE = { width: 1200, height: 630 };
 export const OG = {
@@ -100,11 +99,11 @@ export function OgPoints({ items }: { items: string[] }) {
   );
 }
 
-/** The site-wide preview: wordmark, value proposition, fee from config. */
+/** The site-wide preview: wordmark and value proposition. No fee on the card (owner's call, 2026-12-14). */
 export async function genericOgImage(domain: string, headline: [string, string] = ["Reclaim the SOL locked", "in empty token accounts"]) {
   return new ImageResponse(
     (
-      <OgFrame domain={domain} footer={<OgPoints items={["Non-custodial", "Simulated before you sign", `${FEE_PERCENT_LABEL} of what you reclaim`]} />}>
+      <OgFrame domain={domain} footer={<OgPoints items={["Non-custodial", "Simulated before you sign", "Free to check any wallet"]} />}>
         <div style={{ display: "flex", flexDirection: "column", fontSize: 76, fontWeight: 600, lineHeight: 1.05, letterSpacing: "-0.035em" }}>
           <div style={{ display: "flex" }}>{headline[0]}</div>
           <div style={{ display: "flex", color: OG.accentInk }}>{headline[1]}</div>
