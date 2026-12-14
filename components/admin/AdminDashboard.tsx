@@ -498,7 +498,7 @@ export function AdminDashboard({ wallet, onSignedOut }: { wallet: string; onSign
             initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 16 }}
-            className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-line bg-raised px-4 py-3 text-14 text-hi shadow-[0_18px_40px_-18px_rgb(var(--shadow-ink)/0.5)]"
+            className="fixed bottom-[calc(var(--tabbar-space)+24px)] left-1/2 z-50 -translate-x-1/2 rounded-xl border border-line bg-raised px-4 py-3 text-14 text-hi shadow-[0_18px_40px_-18px_rgb(var(--shadow-ink)/0.5)]"
           >
             {toast}
           </motion.div>
