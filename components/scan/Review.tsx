@@ -1,5 +1,7 @@
 "use client";
 
+import { rememberActivity } from "@/lib/portfolioSession";
+
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { ArrowUpRight, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -10,7 +12,7 @@ import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
 import type { Job } from "@/lib/discover/review";
 import { prepareReview, reviewChange, type ReviewStep } from "@/lib/discover/prepareReview";
-import { BatchSigningError } from "@/lib/walletBatch";
+import { BatchSigningError, claimSigningMethods, WalletBlockedError } from "@/lib/walletBatch";
 import { approveSelection, requireCheck, ReviewError } from "@/lib/discover/transaction";
 import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { WalletProgressCard } from "@/components/app/ExecutingCard";
@@ -21,11 +23,14 @@ export function Review({ jobs, target, finish, onComplete }: {
   jobs: Job[]; target: string; finish: (refresh: boolean) => void; onComplete: (receipts: ClaimReceipt[]) => void;
 }) {
   const { connection } = useConnection();
-  const { publicKey, signTransaction, signAllTransactions } = useWallet();
+  const adapter = useWallet();
+  const { publicKey } = adapter;
+  const { signTransaction, signAllTransactions } = claimSigningMethods(adapter.wallet?.adapter.name, adapter);
   const [steps, setSteps] = useState<ReviewStep[]>([]);
   const grouped = !!signAllTransactions && steps.length > 1;
   const [prepared, setPrepared] = useState(0);
   const [error, setError] = useState("");
+  const [blocked, setBlocked] = useState(false);
   const [phase, setPhase] = useState<"preparing" | "signing" | "sending" | null>(null);
   const [retry, setRetry] = useState(0);
   const [sent, setSent] = useState("");
@@ -79,6 +84,7 @@ export function Review({ jobs, target, finish, onComplete }: {
           confirmed(index, signature) {
             const step = steps[index]!;
             receipts.push(claimReceipt(step, index, signature));
+            if (step.preview.action.minimumGain !== undefined || step.preview.action.credits?.length) rememberActivity(target, signature);
             setConfirmed((prev) => [...prev, signature]);
             setSent("");
             for (const job of step.jobs) job.confirmed?.(signature);
@@ -86,6 +92,7 @@ export function Review({ jobs, target, finish, onComplete }: {
         });
       if (current()) onComplete(receipts);
     } catch (e) {
+      setBlocked(e instanceof WalletBlockedError);
       setError(e instanceof ReviewError || e instanceof BatchSigningError ? e.message : isUserRejection(e) ? "Wallet request declined." :
         "Couldn’t verify confirmation. Check your wallet activity before trying again.");
     } finally {
@@ -96,6 +103,38 @@ export function Review({ jobs, target, finish, onComplete }: {
 
   const submitted = confirmed.length > 0 || !!sent;
   const wrongWallet = !matches || changed.current;
+  const pending = !wrongWallet && !error && !steps.length;
+  useEffect(() => {
+    if (!pending) return;
+    const cancel = (e: KeyboardEvent) => {
+      if (e.key === "Escape") finish(false);
+    };
+    document.addEventListener("keydown", cancel);
+    return () => document.removeEventListener("keydown", cancel);
+  }, [pending, finish]);
+
+  if (pending) {
+    return (
+      <div className="pointer-events-none fixed inset-x-0 bottom-[var(--tabbar-space)] z-40 px-4 pb-[max(16px,env(safe-area-inset-bottom))] max-md:pb-2">
+        <div className="pointer-events-auto mx-auto flex max-w-[480px] items-center gap-3 rounded-3xl border border-line bg-[var(--frame)] p-3 pl-5 shadow-xl backdrop-blur-xl">
+          <Loader2 aria-hidden className="shrink-0 text-accent-ink motion-safe:animate-spin" size={18} />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-14 text-hi" role="status">
+              {plural(count, "selected item")}
+              <span className="sr-only"> · Checking selection</span>
+            </p>
+            <div role="progressbar" aria-label="Selection checks" aria-valuemin={0}
+              aria-valuemax={jobs.length} aria-valuenow={prepared}
+              className="mt-1.5 h-1 overflow-hidden rounded-full bg-line">
+              <div className="h-full origin-left rounded-full bg-accent motion-safe:transition-transform"
+                style={{ transform: `scaleX(${prepared / Math.max(1, jobs.length)})` }} />
+            </div>
+          </div>
+          <Button onClick={() => finish(false)}>Cancel</Button>
+        </div>
+      </div>
+    );
+  }
   if (phase && !wrongWallet) {
     const accounts = jobs.reduce((sum, job) => sum + (job.accounts?.length ?? 0), 0);
     const change = Number(reviewChange(steps));
@@ -120,7 +159,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   const title = wrongWallet ? "Wallet changed" : error ? "Action paused" :
     count > 1 ? "Review " + plural(count, "selected item") : steps[0]?.preview.action.title ?? jobs[0]?.label;
   const status = submitted ? confirmed.length + " of " + steps.length + " confirmed" :
-    steps.length ? plural(steps.length, "transaction") : "Checking selection";
+    steps.length ? plural(steps.length, "transaction") : plural(count, "selected item");
   if (burns && steps.length && !wrongWallet && !phase && !submitted && !error) {
     return (
       <Modal open bare title="Burn tokens and claim" onClose={() => finish(false)}>
@@ -135,18 +174,14 @@ export function Review({ jobs, target, finish, onComplete }: {
       description={shortAddress(target, 6) + " · " + status}
       actions={!phase && <>
         <Button variant="ghost" onClick={() => finish(submitted)}>{submitted ? "Rescan" : "Cancel"}</Button>
-        {!wrongWallet && !submitted && (error ? <Button onClick={refresh}>Review again</Button> :
+        {!wrongWallet && !submitted && !blocked && (error ? <Button onClick={refresh}>Review again</Button> :
           <Button variant="primary" disabled={!steps.length || burns} onClick={() => void sign()}>
             {count > 1 ? "Confirm selection" : steps[0]?.preview.action.expires ? "Swap and close" : "Confirm in wallet"}
           </Button>)}
       </>}>
       {wrongWallet ? <p className="text-14 text-warn">Close this review and reconnect the scanned wallet.</p>
         : error ? <p role="alert" className="text-14 text-warn">{error} {submitted && "Check the transactions below and rescan for remaining items."}</p>
-        : !steps.length ? (
-          <p role="status" className="flex items-center gap-3 text-14 text-mid"><Loader2 className="motion-safe:animate-spin" size={18} />
-            Simulating your selection{jobs.length > 1 ? " · " + prepared + " of " + jobs.length : ""}…
-          </p>
-        ) : <SelectionPreview grouped={grouped} steps={steps} />}
+        : <SelectionPreview grouped={grouped} steps={steps} />}
       {confirmed.map((sig, i) => (
         <a key={sig} className="mt-3 flex items-center gap-1 text-14 text-accent-ink" href={solscanTx(sig)} target="_blank" rel="noopener noreferrer">Confirmed {i + 1} · {shortAddress(sig)} <ArrowUpRight size={14} /></a>
       ))}
