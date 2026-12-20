@@ -49,6 +49,7 @@ import {
 import { mustPreserve, rewardFeeFor } from "./cleanup";
 import { fetchPrices } from "./market";
 import { BatchSigningError, signBatch, signReviewed } from "./walletBatch";
+import { sendWalletClose, type CloseSender } from "./walletClose";
 import { computeIssue, sizeIssue, walletByteLimit } from "./walletBudget";
 import { decodeError, isUserRejection } from "./errors";
 import { feeFor, type ScannedAccount } from "./scan";
@@ -115,8 +116,8 @@ export interface PreflightOffender {
 }
 
 export type BatchOutcome =
-  | { index: number; ok: true; signature: string; accounts: number; rentLamports: number; feeLamports: number }
-  | { index: number; ok: false; signature: string | null; accounts: number; rentLamports: number; feeLamports: number; error: string };
+  | { index: number; ok: true; signature: string; accounts: number; rentLamports: number; feeLamports: number; netLamports?: number }
+  | { index: number; ok: false; signature: string | null; accounts: number; rentLamports: number; feeLamports: number; error: string; unverified?: boolean };
 
 export interface ExecutionProgress {
   phase: "preparing" | "signing" | "sending" | "done";
@@ -131,6 +132,7 @@ export interface ExecutionProgress {
 /** Minimal wallet surface we depend on — satisfied by wallet-adapter's useWallet(). */
 export interface SigningWallet {
   publicKey: PublicKey;
+  sendClose?: CloseSender;
   signTransaction?: <T extends VersionedTransaction>(tx: T) => Promise<T>;
   signAllTransactions?: <T extends VersionedTransaction>(txs: T[]) => Promise<T[]>;
 }
@@ -635,8 +637,16 @@ export async function executePlan(
     error,
   });
 
-  if (!wallet.signTransaction && !wallet.signAllTransactions) throw new Error("This wallet can't sign transactions");
-  if (!wallet.signTransaction || (total > 1 && wallet.signAllTransactions)) {
+  // Pick the route for the entire plan before opening the wallet. Only plain
+  // rent closes may be broadcast by the wallet. Preserve grouped requests.
+  const sendClose = (total === 1 || !wallet.signAllTransactions) && plan.ready.every(batch =>
+    batch.accounts.length > 0 && batch.accounts.every(a => !a.burn &&
+      (a.kind === "token" || (a.kind === "pump" && a.pump && !a.pump.cashbackLamports))))
+    ? wallet.sendClose : undefined;
+  if (!sendClose && !wallet.signTransaction && !wallet.signAllTransactions) {
+    throw new BatchSigningError("This selection needs a wallet that supports signing Solana v0 transactions.");
+  }
+  if (!sendClose && (!wallet.signTransaction || (total > 1 && wallet.signAllTransactions))) {
     return executeAllAtOnce(connection, wallet, plan, onProgress, current);
   }
 
@@ -653,6 +663,23 @@ export async function executePlan(
       if (!current()) break;
       if ((await preflightCheck(connection, owner, batch.accounts)).length) {
         throw new BatchSigningError("An account changed or couldn’t be verified. Scan again.");
+      }
+      if (sendClose) {
+        const { context, value } = await connection.getLatestBlockhashAndContext("confirmed");
+        const tx = await prepareCloseForSigning(connection, owner, batch, value.blockhash);
+        if (!current()) break;
+        emit("signing", position);
+        const result = await sendWalletClose(connection, sendClose, tx, batch, context.slot,
+          () => emit("sending", position));
+        outcomes.push(result);
+        if (!result.ok) {
+          for (const rest of plan.ready.slice(i + 1)) outcomes.push(failed(rest, "Not sent"));
+          break;
+        }
+        closed += result.accounts;
+        recovered += result.netLamports;
+        emit("sending", position);
+        continue;
       }
       const block = await connection.getLatestBlockhash("confirmed");
       lastValidBlockHeight = block.lastValidBlockHeight;
