@@ -37,9 +37,37 @@ function combine(owner: PublicKey, cashback: Action, rent: Action, batch: Job): 
     details: [["Pump.fun cashback", cashback.details[0]![1]], ...cashback.details.slice(1), ...rent.details],
     rewardFees: cashback.rewardFees,
     rentFee: rent.rentFee,
+    closeCount: rent.closeCount,
     minimumGain: cashback.minimumGain + rent.minimumGain,
     recheck: async () => { await cashback.recheck(); await rent.recheck(); },
   };
+}
+
+// Only read-only work overlaps. Preserve selection order even if a later
+// quote finishes first, and stop scheduling work on failure or cancellation.
+async function previewMap<T, R>(items: T[], active: () => boolean, run: (item: T) => Promise<R>,
+  completed?: (result: R) => void): Promise<R[]> {
+  const results: R[] = [];
+  let next = 0;
+  let stopped = false;
+  async function worker() {
+    try {
+      while (!stopped && next < items.length) {
+        requireCheck(active());
+        const i = next++;
+        const result = await run(items[i]!);
+        if (stopped) return;
+        requireCheck(active());
+        results[i] = result;
+        completed?.(result);
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
+    }
+  }
+  await Promise.all([worker(), worker()]);
+  return results;
 }
 
 // Prepare the entire selection before the first wallet request. If a job
@@ -47,27 +75,30 @@ function combine(owner: PublicKey, cashback: Action, rent: Action, batch: Job): 
 export async function prepareReview(connection: Connection, owner: PublicKey, jobs: Job[], active = () => true,
   progress?: (done: number) => void): Promise<ReviewStep[]> {
   requireCheck(jobs.length > 0, "Select at least one item.");
-  const actions: Action[] = [];
-  for (const job of jobs) {
-    requireCheck(active());
-    actions.push(await job.build());
-  }
-  const steps: ReviewStep[] = [];
+  const actions = await previewMap(jobs, active, (job) => job.build());
   const claimIndex = jobs.findIndex((job) => job.nativeCashback);
   const batchIndex = jobs.findIndex((job) => job.accounts?.length);
   const combined = claimIndex >= 0 && batchIndex >= 0
     ? combine(owner, actions[claimIndex]!, actions[batchIndex]!, jobs[batchIndex]!) : null;
-  let done = 0;
+  const plan: { jobs: Job[]; action: Action }[] = [];
   for (const [index, job] of jobs.entries()) {
-    requireCheck(active());
     if (combined && index === batchIndex) continue;
-    const merged = combined && index === claimIndex;
-    const group = merged ? [job, jobs[batchIndex]!] : [job];
-    const { action, change, fee } = await simulate(connection, owner, merged ? combined : actions[index]!);
-    steps.push({ jobs: group, preview: { action, change, fee } });
-    done += group.length;
-    progress?.(done);
+    plan.push(combined && index === claimIndex
+      ? { jobs: [job, jobs[batchIndex]!], action: combined }
+      : { jobs: [job], action: actions[index]! });
   }
+  requireCheck(active());
+  // Share a blockhash only for previews. Approval still rechecks and simulates afresh.
+  const block = plan.length > 1 ? await connection.getLatestBlockhash("confirmed") : undefined;
+  let done = 0;
+  const steps = await previewMap(plan, active, async (step) => {
+    const { action, change, fee } = await simulate(connection, owner, step.action, block);
+    return { jobs: step.jobs, preview: { action, change, fee } };
+  }, (step) => {
+    done += step.jobs.length;
+    progress?.(done);
+  });
+  requireCheck(active());
   requireCheck(steps.every(({preview}) => !preview.action.expires || preview.action.expires > Date.now()),
     "A swap quote expired while preparing the selection. Review again or select fewer swaps.");
   return steps;
