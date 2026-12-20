@@ -8,7 +8,7 @@
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
-import { formatAmount, formatUsd, plural, shortAddress } from "@/lib/format";
+import { formatAmount, formatSol, formatUsd, plural, shortAddress } from "@/lib/format";
 import type { CloseState } from "@/hooks/useClose";
 import { BurnConfirm } from "./BurnConfirm";
 import { ExecutingCard } from "./ExecutingCard";
@@ -76,7 +76,11 @@ export function CloseFlow({ state, owner, solPriceUsd, onConfirm, onCancel, onDe
       </Modal>
 
       <Modal open={state.status === "review"} onClose={onCancel} title="Burn tokens?" bare>
-        {state.status === "review" && <BurnConfirm plan={state.plan} onConfirm={onConfirm} onCancel={onCancel} />}
+        {state.status === "review" && <BurnConfirm accounts={state.plan.ready.flatMap((batch) => batch.accounts)}
+          onConfirm={() => onConfirm(state.plan)} onCancel={onCancel}
+          summary={<>
+            You get <span className="font-mono text-accent-ink tnum">{formatSol(state.plan.totals.netLamports)} SOL</span>
+          </>} />}
       </Modal>
 
       <Modal open={state.status === "executing"} title="Claiming your SOL" dismissible={false} bare>
