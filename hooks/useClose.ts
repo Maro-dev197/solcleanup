@@ -8,7 +8,7 @@
  * Any wallet rejection or RPC failure lands in `error` with a plain message.
  */
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   executePlan,
   planClose,
@@ -19,6 +19,7 @@ import {
   type PreflightOffender,
 } from "@/lib/close";
 import type { ScannedAccount } from "@/lib/scan";
+import { BatchSigningError } from "@/lib/walletBatch";
 import { decodeError, isUserRejection } from "@/lib/errors";
 import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib/referral";
 
@@ -34,6 +35,8 @@ export type CloseState =
 export function useClose() {
   const { connection } = useConnection();
   const { publicKey, signTransaction, signAllTransactions } = useWallet();
+  const session = useRef(0);
+  useEffect(() => () => { session.current++; }, [publicKey]);
   const [state, setState] = useState<CloseState>({ status: "idle" });
 
   const reset = useCallback(() => setState({ status: "idle" }), []);
@@ -43,11 +46,13 @@ export function useClose() {
     async (plan: Plan) => {
       if (!publicKey) return;
       try {
+        const start = session.current;
         const outcomes = await executePlan(
           connection,
           { publicKey, signTransaction, signAllTransactions },
           plan,
           (progress) => setState({ status: "executing", plan, progress }),
+          () => start === session.current,
         );
         setState({ status: "done", plan, outcomes });
         // Referred claims: let the server verify them on-chain for the referrer's stats.
@@ -60,7 +65,7 @@ export function useClose() {
         setState({
           status: "error",
           rejected,
-          message: rejected ? "You rejected the request in your wallet. Nothing was sent and no fee was taken" : decodeError(e),
+          message: rejected ? "You rejected the request in your wallet. Nothing was sent and no fee was taken" : e instanceof BatchSigningError ? e.message : decodeError(e),
         });
       }
     },
@@ -75,6 +80,7 @@ export function useClose() {
   const prepare = useCallback(
     async (accounts: ScannedAccount[]) => {
       if (!publicKey) return;
+      const start = session.current;
       try {
         setState({ status: "checking", label: "Re-checking selected accounts on-chain" });
         const offenders = await preflightCheck(connection, publicKey, accounts);
@@ -92,6 +98,7 @@ export function useClose() {
           (done, total) => setState({ status: "checking", label: `Simulating transaction ${done} of ${total}` }),
           referrer ?? undefined,
         );
+        if (start !== session.current) return;
         if (plan.ready.length === 0) {
           const reason = plan.batches.find((b) => b.simulationError)?.simulationError ?? "No transaction passed simulation";
           setState({ status: "error", message: `${reason}. Nothing was sent to your wallet`, rejected: false });
