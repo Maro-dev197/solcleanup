@@ -21,7 +21,7 @@ import {
   type PreflightOffender,
 } from "@/lib/close";
 import type { ScannedAccount } from "@/lib/scan";
-import { BatchSigningError, claimSigningMethods } from "@/lib/walletBatch";
+import { BatchSigningError, claimMethods } from "@/lib/walletBatch";
 import { decodeError, isUserRejection } from "@/lib/errors";
 import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib/referral";
 
@@ -38,7 +38,7 @@ export function useClose() {
   const { connection } = useConnection();
   const adapter = useWallet();
   const { publicKey } = adapter;
-  const { signTransaction, signAllTransactions } = claimSigningMethods(adapter.wallet?.adapter.name, adapter);
+  const { signTransaction, signAllTransactions, sendClose } = claimMethods(adapter.wallet?.adapter, adapter);
   const session = useRef(0);
   useEffect(() => () => { session.current++; }, [publicKey]);
   const [state, setState] = useState<CloseState>({ status: "idle" });
@@ -53,7 +53,7 @@ export function useClose() {
         const start = session.current;
         const outcomes = await executePlan(
           connection,
-          { publicKey, signTransaction, signAllTransactions },
+          { publicKey, signTransaction, signAllTransactions, sendClose },
           plan,
           (progress) => setState({ status: "executing", plan, progress }),
           () => start === session.current,
@@ -74,7 +74,7 @@ export function useClose() {
         });
       }
     },
-    [connection, publicKey, signTransaction, signAllTransactions],
+    [connection, publicKey, signTransaction, signAllTransactions, sendClose],
   );
 
   /**
