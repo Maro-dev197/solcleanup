@@ -3,8 +3,8 @@ import {
   type TransactionInstruction, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import { sendAndConfirm, type SigningWallet } from "../close";
-import { signBatch, signReviewed } from "../walletBatch";
-import { computeIssue, explicitLimit, sizeIssue, V0_PACKET_BYTES } from "../walletBudget";
+import { signBatch, signReviewed, type FeeQuote } from "../walletBatch";
+import { computeIssue, explicitLimit, reviewBudget, sizeIssue, V0_PACKET_BYTES } from "../walletBudget";
 import { type Balance, units } from "./balances";
 
 export const sol = (amount: number | bigint) => units(BigInt(amount), 9) + " SOL";
@@ -49,7 +49,8 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
   ]);
   const balance = before[0]?.lamports ?? 0;
   requireCheck(Number.isSafeInteger(balance) && balance > 0, "Add SOL to this wallet to pay network fees.");
-  const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: blockhash, instructions: action.instructions })
+  const instructions = discovery ? action.instructions : reviewBudget(action.instructions);
+  const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: blockhash, instructions })
     .compileToV0Message(action.tables);
   const tx = new VersionedTransaction(msg);
   if (discovery) {
@@ -69,7 +70,7 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
   const after = simulation.value.accounts;
   requireCheck(!simulation.value.err && after?.[0],
     "Simulation failed. Check available SOL for fees and account deposits, then scan again.");
-  const limit = explicitLimit(action.instructions);
+  const limit = explicitLimit(instructions);
   if (!discovery && limit !== undefined) {
     const issue = computeIssue(limit, simulation.value.unitsConsumed, action.closeCount);
     if (issue) throw new ReviewError(issue);
@@ -124,15 +125,20 @@ async function checkedTransaction(connection: Connection, owner: PublicKey, prev
   return result;
 }
 
+function feeQuote({ action, fee, change }: Preview): FeeQuote {
+  const net = action.expires && action.minimumGain !== undefined ? Number(action.minimumGain) - fee : change;
+  return { fee, net, swapRent: action.swapRentLamports };
+}
+
 export async function approve(connection: Connection, wallet: SigningWallet, preview: Preview, current: () => boolean,
-  onBroadcast: (signature: string) => void, onPhase?: (phase: "signing" | "sending") => void) {
+  onBroadcast: (signature: string) => void, onPhase?: (phase: "signing" | "sending") => void, quote = feeQuote(preview)) {
   const { action } = preview;
   requireCheck(wallet.signTransaction || wallet.signAllTransactions, "Choose a wallet that supports signing transactions.");
   await action.recheck();
   const { tx, lastValidBlockHeight } = await checkedTransaction(connection, wallet.publicKey, preview);
   requireCheck(current() && (!action.expires || Date.now() < action.expires), "Wallet changed or quote expired. Review again.");
   onPhase?.("signing");
-  const signed = await signReviewed(wallet, tx);
+  const signed = await signReviewed(wallet, tx, { connection, current, quotes: [quote] });
   requireCheck(current(), "Wallet changed. Nothing was submitted.");
   requireCheck(!action.expires || Date.now() < action.expires, "Quote expired before submission. Review again.");
   // The fee transfer has a fixed amount. Recheck the source and the wallet's
@@ -142,6 +148,10 @@ export async function approve(connection: Connection, wallet: SigningWallet, pre
     if (action.rewardFees) await checkedTransaction(connection, wallet.publicKey, preview,
       { blockhash: tx.message.recentBlockhash, lastValidBlockHeight });
     requireCheck(current(), "Wallet changed. Nothing was submitted.");
+  }
+  if (quote.adjustedFee !== undefined) {
+    requireCheck(await connection.getBlockHeight("confirmed") <= lastValidBlockHeight &&
+      current() && (!action.expires || Date.now() < action.expires), "Wallet changed or approval expired. Review again.");
   }
   if (action.signer) signed.sign([action.signer]);
   onPhase?.("sending");
@@ -154,7 +164,7 @@ type Events = {
   current: () => boolean;
   phase: (phase: "preparing" | "signing" | "sending") => void;
   broadcast: (signature: string) => void;
-  confirmed: (index: number, signature: string) => void;
+  confirmed: (index: number, signature: string, adjustedFee?: number) => void;
 };
 
 export async function approveSelection(connection: Connection, wallet: SigningWallet, previews: Preview[], events: Events) {
@@ -164,8 +174,9 @@ export async function approveSelection(connection: Connection, wallet: SigningWa
     for (const [index, preview] of previews.entries()) {
       requireCheck(current(), "Wallet changed. Review again.");
       phase("preparing");
-      const signature = await approve(connection, wallet, preview, current, broadcast, phase);
-      confirmed(index, signature);
+      const quote = feeQuote(preview);
+      const signature = await approve(connection, wallet, preview, current, broadcast, phase, quote);
+      confirmed(index, signature, quote.adjustedFee);
     }
     return;
   }
@@ -194,7 +205,8 @@ export async function approveSelection(connection: Connection, wallet: SigningWa
   };
   await checkHeight();
   phase("signing");
-  const signed = await signBatch(wallet, txs);
+  const quotes = previews.map(feeQuote);
+  const signed = await signBatch(wallet, txs, { connection, current, quotes });
   check();
   // The wallet signs first, then the local temporary swap accounts co-sign.
   const raw = signed.map((tx, i) => {
@@ -212,6 +224,6 @@ export async function approveSelection(connection: Connection, wallet: SigningWa
     await checkHeight(index);
     const outcome = await sendAndConfirm(connection, bytes, block.lastValidBlockHeight, broadcast);
     requireCheck(!outcome.err, "Transaction failed on-chain. A network fee may still apply.");
-    confirmed(index, outcome.signature);
+    confirmed(index, outcome.signature, quotes[index]!.adjustedFee);
   }
 }
