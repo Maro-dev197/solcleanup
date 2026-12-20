@@ -28,6 +28,8 @@ const CSP = [
 const nextConfig: NextConfig = {
   outputFileTracingRoot: path.join(__dirname),
   reactStrictMode: true,
+  // Keep the navbar pages compiled when switching among them during development.
+  onDemandEntries: { maxInactiveAge: 30 * 60_000, pagesBufferLength: 16 },
   // Preview images rendered on demand read Geist from node_modules at runtime;
   // file tracing can't see that, so ship the font files with those functions.
   outputFileTracingIncludes: {
@@ -38,6 +40,9 @@ const nextConfig: NextConfig = {
     ],
   },
   poweredByHeader: false,
+  async redirects() {
+    return [{ source: "/discover", destination: "/check", permanent: false }];
+  },
   images: {
     // Token logos come from many hosts; we render them with a plain <img> and
     // a fallback, so no remote image optimisation is configured.
