@@ -76,7 +76,7 @@ export async function creatorClaim(connection: Connection, owner: PublicKey, sou
   const ata = ro(ASSOCIATED_TOKEN_PROGRAM_ID);
   if (!mint) {
     requireCheck(source === "pumpCreator" && item.lamports && item.lamports > 0n);
-    return { title, details, minimumGain: item.lamports, recheck,
+    return { title, details, minimumGain: item.lamports, recheck, pumpCreator: { vault: address, gross: item.lamports },
       instructions: [instruction(pump, "1416567bc61cdb84", [rw(owner), rw(address), system, ...events(pump)])] };
   }
   requireCheck(item.raw && item.raw > 0n);
