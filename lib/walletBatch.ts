@@ -1,4 +1,5 @@
 import { ed25519 } from "@noble/curves/ed25519";
+import type { Adapter } from "@solana/wallet-adapter-base";
 import { MessageV0, VersionedTransaction } from "@solana/web3.js";
 import type { SigningWallet } from "./close";
 import { isUserRejection } from "./errors";
@@ -13,6 +14,34 @@ export function claimSigningMethods(name: string | undefined, methods: Pick<Sign
   return { signTransaction: methods.signTransaction, signAllTransactions: undefined };
 }
 
+// Wallet Standard can expose different versions and capabilities for each
+// method and each connected account. A generic sendTransaction wrapper alone
+// does not mean the wallet can broadcast a v0 transaction itself.
+export function claimMethods(adapter: Adapter | undefined,
+  methods: Pick<SigningWallet, "signTransaction" | "signAllTransactions"> & { sendTransaction: SigningWallet["sendClose"] }) {
+  const name = adapter?.name.trim() ?? "";
+  const signing = claimSigningMethods(name, methods);
+  let sign = !!adapter?.supportedTransactionVersions?.has(0);
+  let send = sign && /^(solflare|coinbase wallet)$/i.test(name);
+  if (adapter && "standard" in adapter && adapter.standard) {
+    const { accounts, features } = adapter.wallet;
+    const account = accounts.find(a => a.address === adapter.publicKey?.toBase58());
+    const available = account?.chains.includes("solana:mainnet") ? account.features : [];
+    const signKey = "solana:signTransaction";
+    const sendKey = "solana:signAndSendTransaction";
+    sign = available.includes(signKey) && signKey in features &&
+      features[signKey].supportedTransactionVersions.includes(0);
+    send = available.includes(sendKey) && sendKey in features &&
+      features[sendKey].supportedTransactionVersions.includes(0);
+  }
+  // Keep Phantom's existing single-signature flow when available.
+  return {
+    signTransaction: sign ? signing.signTransaction : undefined,
+    signAllTransactions: sign ? signing.signAllTransactions : undefined,
+    sendClose: send && !(sign && signing.signTransaction && /^phantom\b/i.test(name)) ? methods.sendTransaction : undefined,
+  };
+}
+
 function checkSigningError(error: unknown): never {
   const message = error instanceof Error ? error.message : String(error);
   if (/blocked|could be malicious|unsafe request/i.test(message)) {
@@ -23,11 +52,13 @@ function checkSigningError(error: unknown): never {
 }
 
 // https://github.com/Jac0xb/lighthouse/blob/main/programs/lighthouse/src/instruction.rs
-const lighthouse = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
+export const lighthouse = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 // Only single-target account, mint, token and stake assertions. Never memory writes or closes.
 const assertions = new Set([2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
+export const isWalletAssertion = (data: Uint8Array, targets: number) =>
+  targets === 1 && data.length > 1 && assertions.has(data[0]!);
 
-/** Phantom can recompile the v0 key list when it adds Lighthouse assertions.
+/** Wallets can recompile the v0 key list with or without Lighthouse assertions.
  * Reindex a private copy of the review, never the wallet's signed message. */
 export function matchesReview(original: Buffer, tx: VersionedTransaction) {
   const actual = tx.message;
@@ -37,11 +68,12 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
   const expected = MessageV0.deserialize(original);
   const oldKeys = expected.staticAccountKeys;
   const keys = actual.staticAccountKeys;
-  if (keys.length !== oldKeys.length + 1 || keys.length + expected.numAccountKeysFromLookups > 256) return false;
+  const added = keys.length - oldKeys.length;
+  if ((added !== 0 && added !== 1) || keys.length + expected.numAccountKeysFromLookups > 256) return false;
   const positions = new Map(keys.map((key, index) => [key.toBase58(), index]));
-  const programIndex = positions.get(lighthouse);
-  if (positions.size !== keys.length || programIndex === undefined ||
-      actual.isAccountSigner(programIndex) || actual.isAccountWritable(programIndex)) return false;
+  const programIndex = added ? positions.get(lighthouse) : undefined;
+  if (positions.size !== keys.length || (added && (programIndex === undefined ||
+      actual.isAccountSigner(programIndex) || actual.isAccountWritable(programIndex)))) return false;
 
   // Require a bijection within permission groups. Signer positions (including
   // the fee payer) are fixed. No new accounts other than the read-only guard.
@@ -55,18 +87,18 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
     indices.push(j);
   }
   const guards = actual.compiledInstructions.slice(expected.compiledInstructions.length);
-  if (!guards.length || !guards.every(ix => {
+  if (Boolean(guards.length) !== Boolean(added) || !guards.every(ix => {
     const target = ix.accountKeyIndexes[0];
-    return ix.programIdIndex === programIndex && ix.data.length > 1 && assertions.has(ix.data[0]!) &&
-      ix.accountKeyIndexes.length === 1 && target !== undefined && target !== programIndex &&
+    return ix.programIdIndex === programIndex && isWalletAssertion(ix.data, ix.accountKeyIndexes.length) &&
+      target !== undefined && target !== programIndex &&
       target < keys.length + expected.numAccountKeysFromLookups;
   })) return false;
 
   // Lookup tables must remain byte-identical. Their loaded keys follow all
-  // static keys, so each loaded index shifts by exactly one.
-  const remap = (i: number) => i < oldKeys.length ? indices[i]! : i + 1;
+  // static keys, so only an added guard key shifts loaded indices.
+  const remap = (i: number) => i < oldKeys.length ? indices[i]! : i + added;
   expected.staticAccountKeys = keys;
-  expected.header.numReadonlyUnsignedAccounts++;
+  expected.header.numReadonlyUnsignedAccounts += added;
   for (const ix of expected.compiledInstructions) {
     ix.programIdIndex = remap(ix.programIdIndex);
     ix.accountKeyIndexes = ix.accountKeyIndexes.map(remap);
