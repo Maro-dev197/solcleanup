@@ -16,6 +16,7 @@ const ALLOWED = new Set([
   "getBalance",
   "getFeeForMessage",
   "getLatestBlockhash",
+  "isBlockhashValid",
   "getRecentPrioritizationFees",
   "getMinimumBalanceForRentExemption",
   "simulateTransaction",
