@@ -4,9 +4,9 @@ import { PageShell } from "@/components/site/PageShell";
 import { AddressCheck } from "@/components/landing/AddressCheck";
 
 export const metadata: Metadata = pageMetadata({
-  title: "How much SOL is locked in your wallet? Check any address",
+  title: "Check Solana addresses for stranded SOL, rewards and rent",
   description:
-    "Paste any Solana address to see how much SOL rent is locked in its empty token accounts. Free and read-only: nothing to connect and nothing to sign.",
+    "Find refundable rent, unclaimed rewards and excess SOL. Scan a wallet, mint, token account or multisig without connecting.",
   path: "/check",
 });
 
