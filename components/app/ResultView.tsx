@@ -8,7 +8,9 @@
 import { motion, useReducedMotion } from "framer-motion";
 import { Check, ExternalLink, LineChart, RotateCw, X } from "lucide-react";
 import Link from "next/link";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useConnection } from "@solana/wallet-adapter-react";
+import { verifyReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { Button, buttonClass } from "@/components/ui/Button";
 import { ShareCard } from "@/components/ui/ShareCard";
@@ -84,27 +86,69 @@ function SuccessBadge({ reduce }: { reduce: boolean }) {
   );
 }
 
-export function ResultView({
-  outcomes,
-  plan,
-  solPriceUsd,
-  onRescan,
-}: {
-  outcomes: BatchOutcome[];
-  plan: Plan;
-  solPriceUsd: number | null;
-  onRescan: () => void;
+type ResultProps = { solPriceUsd: number | null; onRescan: () => void };
+
+export function ResultView({ outcomes, plan, ...props }: ResultProps & { outcomes: BatchOutcome[]; plan: Plan }) {
+  const network = plan.ready.filter((b) => outcomes.some((o) => o.ok && o.index === b.index))
+    .reduce((s, b) => s + b.networkFeeLamports, 0);
+  return <ResultContent outcomes={outcomes} network={network} {...props} />;
+}
+
+export function ClaimResultView({ receipts, owner, ...props }: ResultProps & { receipts: ClaimReceipt[]; owner: string }) {
+  const { connection } = useConnection();
+  const [outcomes, setOutcomes] = useState(receipts);
+  const [attempt, setAttempt] = useState(0);
+  const [retry, setRetry] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let remaining = receipts;
+    async function check(round: number) {
+      const checked: ClaimReceipt[] = [];
+      for (const receipt of remaining) {
+        if (cancelled) return;
+        checked.push(receipt.estimated ? await verifyReceipt(connection, owner, receipt) : receipt);
+      }
+      if (cancelled) return;
+      setOutcomes(checked);
+      remaining = checked;
+      if (!checked.some((r) => r.estimated)) return;
+      if (round < 2) timer = setTimeout(() => void check(round + 1), 1000 * (round + 1));
+      else setRetry(true);
+    }
+    void check(0);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [connection, owner, receipts, attempt]);
+
+  return <ResultContent outcomes={outcomes} network={0} {...props}
+    retry={retry ? () => { setRetry(false); setAttempt((n) => n + 1); } : undefined} />;
+}
+
+const receiptAmount = (o: BatchOutcome | ClaimReceipt) =>
+  "netLamports" in o ? o.netLamports : Math.max(0, o.rentLamports - o.feeLamports);
+
+function receiptLabel(amount: number) {
+  const digits = amount !== 0 && Math.abs(amount) < 50_000 ? 9 : 4;
+  return (amount > 0 ? "+" : "") + formatSol(amount, digits) + " SOL";
+}
+
+export function ResultContent({ outcomes, network, solPriceUsd, onRescan, retry, demo }: ResultProps & {
+  outcomes: (BatchOutcome | ClaimReceipt)[]; network: number; retry?: () => void; demo?: { restart: () => void };
 }) {
   const reduce = !!useReducedMotion();
   const ok = outcomes.filter((o) => o.ok);
   const failed = outcomes.filter((o) => !o.ok);
-  const gross = ok.reduce((s, o) => s + o.rentLamports, 0);
-  const fee = ok.reduce((s, o) => s + o.feeLamports, 0);
-  const network = plan.ready.filter((b) => ok.some((o) => o.index === b.index)).reduce((s, b) => s + b.networkFeeLamports, 0);
-  const net = Math.max(0, gross - fee - network);
+  const net = Math.max(0, ok.reduce((sum, o) => sum + receiptAmount(o), 0) - network);
+  const estimated = ok.some((o) => "estimated" in o && o.estimated);
+  const tokens = ok.some((o) => "tokenPayout" in o && o.tokenPayout);
+  const swapRent = ok.reduce((sum, o) => sum + ("swapRentLamports" in o ? o.swapRentLamports ?? 0 : 0), 0);
   const closed = ok.reduce((s, o) => s + o.accounts, 0);
   const allFailed = ok.length === 0;
-  const sol = (n: number) => formatSol(n);
+  const sol = (n: number) => formatSol(n, net > 0 && net < 50_000 ? 9 : 4);
+  const subtitle = estimated
+    ? (retry ? "Estimated amount · receipts unavailable" : "Estimated amount · checking receipts")
+    : (tokens ? "Rewards are in your wallet" : "now in your wallet");
 
   return (
     <section
@@ -130,26 +174,27 @@ export function ResultView({
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5, ease, delay: 0.5 }}
         >
-          {allFailed ? "No accounts were closed" : failed.length > 0 ? "Partly done. Here's what landed" : "SOL reclaimed"}
+          {allFailed ? "No accounts were closed" : failed.length > 0 ? "Partly done. Here's what landed" : tokens && !net ? "Rewards claimed" : "SOL reclaimed"}
         </motion.h1>
 
         {!allFailed && (
           <>
-            <motion.p
+            {(!tokens || net > 0) && <motion.p
               className="display mt-2 font-mono text-48 font-medium text-accent-ink sm:text-72"
               initial={reduce ? false : { opacity: 0, scale: 0.9 }}
               animate={{ opacity: 1, scale: 1 }}
               transition={{ type: "spring", stiffness: 220, damping: 22, delay: 0.55 }}
             >
               +<AnimatedNumber value={net} format={sol} duration={1.4} /> <span className="text-accent-dim">SOL</span>
-            </motion.p>
+            </motion.p>}
             <motion.p
               className="mt-2 text-14 text-meta"
               initial={reduce ? false : { opacity: 0 }}
               animate={{ opacity: 1 }}
               transition={{ duration: 0.5, delay: 0.9 }}
             >
-              {solPriceUsd ? `≈ ${formatUsd((net / 1e9) * solPriceUsd)} · ` : ""}now in your wallet
+              {solPriceUsd && net > 0 ? `≈ ${formatUsd((net / 1e9) * solPriceUsd)} · ` : ""}
+              {demo ? "Demo only · no SOL moved" : subtitle}
             </motion.p>
 
             {/* Quick facts */}
@@ -159,7 +204,7 @@ export function ResultView({
               animate="shown"
               variants={{ hidden: {}, shown: { transition: { staggerChildren: 0.08, delayChildren: 1 } } }}
             >
-              {[plural(closed, "account") + " closed", plural(ok.length, "transaction"), "Confirmed on-chain"].map((t) => (
+              {[...(closed ? [plural(closed, "account") + " closed"] : []), plural(ok.length, "transaction"), demo ? "Simulated" : "Confirmed on-chain"].map((t) => (
                 <motion.li
                   key={t}
                   variants={{ hidden: { opacity: 0, y: 8 }, shown: { opacity: 1, y: 0, transition: { duration: 0.4, ease } } }}
@@ -170,6 +215,14 @@ export function ResultView({
                 </motion.li>
               ))}
             </motion.ul>
+            {swapRent > 0 && <motion.div role="status"
+              initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.4, delay: 1.1, ease }}
+              className="mx-auto mt-5 max-w-[520px] rounded-2xl border border-accent/25 bg-accent/[0.06] px-4 py-3 text-14 text-mid">
+              <p className="text-hi">{demo ? "Sample rent included" : "Swap rent already included"} · <span className="font-mono text-accent-ink">{formatSol(swapRent, 9)} SOL</span></p>
+              <p className="mt-1">Sweep &amp; Swap closes the accounts it empties. {demo ? "A rescan can find other empty accounts." :
+                <button type="button" className="font-medium text-accent-ink hover:underline" onClick={onRescan}>Check for more rent</button>}</p>
+            </motion.div>}
           </>
         )}
 
@@ -186,8 +239,8 @@ export function ResultView({
                 {o.ok ? <Check size={14} strokeWidth={2.25} aria-label="Succeeded" /> : <X size={14} strokeWidth={2.25} aria-label="Failed" />}
               </span>
               <span className="text-hi">
-                {plural(o.accounts, "account")}
-                {o.ok && <span className="text-meta"> · +{formatSol(Math.max(0, o.rentLamports - o.feeLamports))} SOL</span>}
+                {!("title" in o) || (o.accounts && !demo && o.swapRentLamports === undefined) ? plural(o.accounts, "account") : o.title}
+                {o.ok && <span className="text-meta"> · {receiptLabel(receiptAmount(o))}</span>}
               </span>
               {o.signature ? (
                 <a
@@ -201,7 +254,7 @@ export function ResultView({
                   <span className="sr-only">(view on Solscan)</span>
                 </a>
               ) : (
-                <span className="ml-auto font-mono text-12 text-meta">not sent</span>
+                <span className="ml-auto font-mono text-12 text-meta">{demo ? "Sample" : "not sent"}</span>
               )}
               {!o.ok && <p className="w-full pl-9 text-12 text-meta">{o.error}. Nothing was charged for this one.</p>}
             </li>
@@ -217,15 +270,21 @@ export function ResultView({
         >
           <Button variant={allFailed ? "primary" : "secondary"} onClick={onRescan}>
             <RotateCw size={16} strokeWidth={1.5} aria-hidden />
-            {failed.length > 0 ? "Rescan and retry" : "Rescan wallet"}
+            {demo ? "Replay animation" : failed.length > 0 ? "Rescan and retry" : "Rescan wallet"}
           </Button>
           {!allFailed && (
             <>
-              <Link href="/portfolio" className={buttonClass("secondary", "md")}>
-                <LineChart size={16} strokeWidth={1.5} aria-hidden />
-                View portfolio
-              </Link>
-              <ShareCard lamports={net} count={ok.length} />
+              {demo ? (
+                <Button onClick={demo.restart}>Start over</Button>
+              ) : (
+                <Link href="/portfolio" className={buttonClass("secondary", "md")}>
+                  <LineChart size={16} strokeWidth={1.5} aria-hidden />
+                  View portfolio
+                </Link>
+              )}
+              {estimated ? (
+                <Button disabled={!retry} onClick={retry}>{retry ? "Retry receipts" : "Verifying amount…"}</Button>
+              ) : <ShareCard lamports={net} count={ok.length} demo={!!demo} />}
             </>
           )}
         </motion.div>
