@@ -1,5 +1,6 @@
 import { Reveal } from "@/components/ui/Reveal";
-import { FEE_PERCENT_LABEL, VALUE_THRESHOLD_USD } from "@/lib/config";
+import { swapRule } from "@/lib/cleanup";
+import { SWAP_PERCENT_LABEL, FEE_PERCENT_LABEL, VALUE_THRESHOLD_USD } from "@/lib/config";
 
 interface Rule {
   title: string;
@@ -17,7 +18,7 @@ const GROUPS: { title: string; rules: Rule[] }[] = [
       },
       {
         title: "No tracking of wallet contents",
-        body: "No analytics on what you hold. Price and name lookups send only public token addresses.",
+        body: "No analytics on what you hold. Jupiter receives token mints for pricing. Swap quotes include the amount and a temporary trading address.",
       },
     ],
   },
@@ -26,11 +27,11 @@ const GROUPS: { title: string; rules: Rule[] }[] = [
     rules: [
       {
         title: "Only zero-balance accounts",
-        body: `Empty accounts are selected by default. Dust under $${VALUE_THRESHOLD_USD} is only burned if you add it yourself, and the review names every token before you sign.`,
+        body: `Empty accounts are selected by default. ${swapRule} The Burn tab routes eligible selections to swap review. Failed swaps never fall back to burning.`,
       },
       {
         title: "Nothing with value is pre-selected",
-        body: "The default selection is empty accounts only. Dust, tokens, NFTs and cNFTs are burned only when you tick them, and you confirm the burn by name.",
+        body: "The default selection includes eligible rewards and empty accounts. You choose which tokens to burn and confirm each burn by name.",
       },
       {
         title: "NFTs, LP and staking tokens are off-limits",
@@ -47,11 +48,11 @@ const GROUPS: { title: string; rules: Rule[] }[] = [
     rules: [
       {
         title: "Re-checked, then simulated",
-        body: "Every selected account is read again right before signing. If one now holds a balance, the action stops and names the token. A transaction that fails simulation never reaches your wallet.",
+        body: "Every selected account is read again right before signing. Changed balances can stop the action. A transaction that fails simulation never reaches your wallet.",
       },
       {
         title: "The fee can't be taken on its own",
-        body: `The ${FEE_PERCENT_LABEL} fee is paid inside the same transaction as the closes. If the transaction fails, no fee moves.`,
+        body: `The ${FEE_PERCENT_LABEL} fee on rewards, rent and stranded SOL is part of each claim. Swaps carry a ${SWAP_PERCENT_LABEL} fee. If a transaction fails, only network fees may apply.`,
       },
     ],
   },
@@ -65,7 +66,7 @@ export function Safety() {
           Built so you can&apos;t lose anything that matters
         </h1>
         <p className="mt-6 max-w-[560px] text-16 text-mid">
-          The only thing SolCleanup closes is an account that holds nothing. These rules are enforced in code, not in copy.
+          Check balances without signing. Review each claim, stake withdrawal or swap before approving it in your wallet.
         </p>
       </Reveal>
       <div className="mt-12 grid gap-12 border-t border-line pt-12 md:mt-16 lg:grid-cols-3 lg:gap-16">
