@@ -1,16 +1,17 @@
 /**
- * Preview image for a shared wallet check: the real numbers in big type.
+ * Preview image for a shared wallet or mint check.
  * Any failure (bad address, rate limit, slow scan) falls back to the generic
  * site image instead of erroring.
  */
 import { ImageResponse } from "next/og";
-import { parseAddress } from "@/lib/scan";
+import { parseAddress } from "@/lib/address";
+import { mintOgImage } from "@/lib/mintOg";
 import { formatSol, plural, shortAddress } from "@/lib/format";
 import { OG, OG_SIZE, OgFrame, OgPoints, domainOf, fontOptions, genericOgImage } from "@/lib/og";
 import { SITE_URL } from "@/lib/site";
 import { checkForImage } from "@/lib/server/checkScan";
 
-export const alt = "SOL rent locked in a Solana wallet's empty token accounts, checked with SolCleanup";
+export const alt = "SolCleanup address check for stranded SOL and refundable rent";
 export const size = OG_SIZE;
 export const contentType = "image/png";
 
@@ -18,10 +19,11 @@ export default async function Image({ params }: { params: Promise<{ address: str
   const domain = domainOf(SITE_URL);
   try {
     const { address } = await params;
-    const key = parseAddress(decodeURIComponent(address));
+    const key = parseAddress(address);
     if (!key) return genericOgImage(domain);
     const r = await checkForImage(key.toBase58());
-    if (!r.ok) return genericOgImage(domain);
+    if (!r.ok) return genericOgImage(domain, ["Check a Solana address", "for stranded SOL"]);
+    if (r.kind === "mint") return await mintOgImage(r.mint, domain);
     const t = r.summary.totals;
     const short = shortAddress(key.toBase58(), 4);
     if (t.closable === 0) return genericOgImage(domain, ["Nothing to reclaim", `in ${short} right now`]);
