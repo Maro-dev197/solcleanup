@@ -8,6 +8,7 @@ import { sizeIssue, V0_PACKET_BYTES } from "./walletBudget";
 
 export class BatchSigningError extends Error {}
 export class WalletBlockedError extends BatchSigningError {}
+export class WalletSubmissionUnknownError extends BatchSigningError {}
 
 // Choose the request shape before review. A failed wallet request is never retried.
 export function claimSigningMethods(name: string | undefined, methods: Pick<SigningWallet, "signTransaction" | "signAllTransactions">) {
@@ -40,6 +41,7 @@ export function claimMethods(adapter: Adapter | undefined,
     signTransaction: sign ? signing.signTransaction : undefined,
     signAllTransactions: sign ? signing.signAllTransactions : undefined,
     sendClose: send && !(sign && signing.signTransaction && /^phantom\b/i.test(name)) ? methods.sendTransaction : undefined,
+    sendCreator: send && /^solflare\b/i.test(name) ? methods.sendTransaction : undefined,
   };
 }
 
@@ -110,63 +112,102 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
 
 export type NetworkFeeChange = { index: number; before: number; after: number; net: number };
 export type ConfirmNetworkFee = (changes: NetworkFeeChange[]) => Promise<boolean>;
-export type FeeQuote = { fee: number; net: number; swapRent?: number; adjustedFee?: number };
+export type FeeQuote = { fee: number; net: number; swapRent?: number; adjustedFee?: number; refreshedBlockhash?: string };
 type FeeCheck = { connection: Connection; current: () => boolean; quotes: FeeQuote[] };
 
-// Compare private copies. Only unit price and budget placement can differ. Keep
-// the order and bytes of every application instruction and all lookup tables.
+// Require an explicit bounded limit. Removing the optional price means zero.
+// Reject unknown, duplicate or malformed budget instructions.
 function budget(message: MessageV0) {
   const index = message.staticAccountKeys.findIndex(k => k.equals(ComputeBudgetProgram.programId));
   if (index < 0 || message.isAccountSigner(index) || message.isAccountWritable(index)) return;
   const entries = message.compiledInstructions.filter(ix => ix.programIdIndex === index);
-  if (entries.length !== 2 || entries.some(ix => ix.accountKeyIndexes.length)) return;
+  if (entries.some(ix => ix.accountKeyIndexes.length)) return;
   const limit = entries.find(ix => ix.data[0] === 2)?.data;
   const price = entries.find(ix => ix.data[0] === 3)?.data;
-  if (limit?.length !== 5 || price?.length !== 9) return;
+  if (limit?.length !== 5 || (price && price.length !== 9) || entries.length !== (price ? 2 : 1)) return;
   const units = Buffer.from(limit).readUInt32LE(1);
   if (!units || units > CU_SIMULATION_LIMIT) return;
-  const micro = new DataView(price.buffer, price.byteOffset, price.byteLength).getBigUint64(1, true);
+  const micro = price ? new DataView(price.buffer, price.byteOffset, price.byteLength).getBigUint64(1, true) : 0n;
   return { index, entries, units, priority: (BigInt(units) * micro + 999_999n) / 1_000_000n };
 }
 
-function budgetDifference(original: Buffer, signed: VersionedTransaction) {
+type WalletChange = { priorityDelta: bigint; changedLimit?: number; refreshedBlockhash?: string };
+
+// Normalize only private copies. Every application instruction, signer,
+// destination, privilege and lookup must still match the reviewed transaction.
+function walletDifference(original: Buffer, signed: VersionedTransaction): WalletChange | undefined {
   if (signed.version !== 0 || original[0] !== 0x80) return;
   const expected = MessageV0.deserialize(original);
   const actual = MessageV0.deserialize(signed.message.serialize());
   const before = budget(expected);
   const after = budget(actual);
-  if (!before || !after || before.units !== after.units ||
+  if (!before || !after ||
       !before.entries.every((ix, i) => ix === expected.compiledInstructions[i])) return;
+  const refreshedBlockhash = actual.recentBlockhash !== expected.recentBlockhash ? actual.recentBlockhash : undefined;
+  actual.recentBlockhash = expected.recentBlockhash;
+  // Wallet assertions may precede the claim. Only move a newly added guard
+  // program in this comparison. matchesReview checks each opcode and target.
+  const guard = expected.staticAccountKeys.some(k => k.toBase58() === lighthouse) ? -1 :
+    actual.staticAccountKeys.findIndex(k => k.toBase58() === lighthouse);
   actual.compiledInstructions = [
     ...before.entries.map(ix => ({ ...ix, programIdIndex: after.index })),
-    ...actual.compiledInstructions.filter(ix => ix.programIdIndex !== after.index),
+    ...actual.compiledInstructions.filter(ix => ix.programIdIndex !== after.index && ix.programIdIndex !== guard),
+    ...actual.compiledInstructions.filter(ix => ix.programIdIndex === guard),
   ];
-  if (matchesReview(original, new VersionedTransaction(actual))) return after.priority - before.priority;
+  if (!matchesReview(original, new VersionedTransaction(actual))) return;
+  return { priorityDelta: after.priority - before.priority, refreshedBlockhash,
+    changedLimit: before.units === after.units ? undefined : after.units };
 }
 
-async function verifyBudgets(wallet: SigningWallet, check: FeeCheck, signed: VersionedTransaction[], changes: Map<number, bigint>) {
+export async function checkWalletBlockhash(connection: Connection, hash: string) {
+  try {
+    if ((await connection.isBlockhashValid(hash, { commitment: "confirmed" })).value === true) return;
+  } catch { /* An unavailable RPC cannot establish validity. */ }
+  throw new BatchSigningError("Couldn’t verify the wallet’s refreshed blockhash. Review again. Nothing was submitted.");
+}
+
+async function verifyChanges(wallet: SigningWallet, check: FeeCheck, signed: VersionedTransaction[], changes: Map<number, WalletChange>) {
   const increases: NetworkFeeChange[] = [];
-  for (const [index, difference] of changes) {
+  const hashes = new Map<string, Promise<void>>();
+  async function verify(index: number, difference: WalletChange) {
     const quote = check.quotes[index];
     if (!quote || !check.current()) throw new BatchSigningError("Wallet changed. Nothing was submitted.");
-    // Re-simulate the actual message without sending any user's signatures.
+    const { refreshedBlockhash, changedLimit, priorityDelta } = difference;
+    if (refreshedBlockhash) {
+      const valid = hashes.get(refreshedBlockhash) ?? checkWalletBlockhash(check.connection, refreshedBlockhash);
+      hashes.set(refreshedBlockhash, valid);
+      await valid;
+    }
+    // Simulate the wallet's exact message, never its signatures. In particular
+    // don't replace the recent blockhash or estimate a missing compute limit.
     const tx = new VersionedTransaction(signed[index]!.message);
     const [cost, simulation] = await Promise.all([
       check.connection.getFeeForMessage(tx.message, "confirmed"),
-      check.connection.simulateTransaction(tx, { commitment: "confirmed", sigVerify: false }),
-    ]);
+      check.connection.simulateTransaction(tx, { commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: false }),
+    ]).catch(() => { throw new BatchSigningError("Couldn’t check the wallet transaction with the network. Nothing was submitted."); });
     const fee = cost.value;
     if (simulation.value.err !== null || fee == null || !Number.isSafeInteger(fee) || fee < 0 ||
-        BigInt(fee) !== BigInt(quote.fee) + difference) {
+        BigInt(fee) !== BigInt(quote.fee) + priorityDelta) {
       throw new BatchSigningError("Couldn’t verify the wallet’s network fee or simulation. Nothing was submitted.");
+    }
+    const used = simulation.value.unitsConsumed;
+    if (changedLimit !== undefined && (used == null || !Number.isSafeInteger(used) || used <= 0 || used > changedLimit)) {
+      throw new BatchSigningError("Couldn’t verify the wallet’s compute limit. Nothing was submitted.");
     }
     const net = quote.net + quote.fee - fee;
     if ((quote.net > 0 && net <= 0) || (quote.swapRent !== undefined && net <= quote.swapRent)) {
       throw new BatchSigningError("The network fee would use up the proceeds. Nothing was submitted.");
     }
     quote.adjustedFee = fee;
+    quote.refreshedBlockhash = refreshedBlockhash;
     if (fee > quote.fee) increases.push({ index, before: quote.fee, after: fee, net });
   }
+  // Bound RPC concurrency while sharing the validity check across a batch.
+  const entries = [...changes];
+  for (let i = 0; i < entries.length; i += 3) {
+    await Promise.all(entries.slice(i, i + 3).map(([index, change]) => verify(index, change)));
+  }
+  increases.sort((a, b) => a.index - b.index);
   if (!check.current()) throw new BatchSigningError("Wallet changed. Nothing was submitted.");
   if (increases.length && !await wallet.confirmNetworkFee?.(increases)) {
     throw new BatchSigningError("The updated network fee wasn’t approved. Nothing was submitted.");
@@ -208,7 +249,7 @@ async function checkedRequest(wallet: SigningWallet, txs: VersionedTransaction[]
   }
   const incomplete = "The wallet did not return every transaction. This request was not submitted.";
   if (signed?.length !== messages.length) throw new BatchSigningError(incomplete);
-  const changes = new Map<number, bigint>();
+  const changes = new Map<number, WalletChange>();
   const results = messages.map((message, index) => {
     const tx = signed[index];
     if (!tx) throw new BatchSigningError(incomplete);
@@ -217,8 +258,9 @@ async function checkedRequest(wallet: SigningWallet, txs: VersionedTransaction[]
     if (raw.length > V0_PACKET_BYTES) throw new BatchSigningError("The signed transaction exceeds the packet limit. Nothing was submitted.");
     const checked = VersionedTransaction.deserialize(raw);
     if (!matchesReview(message, checked)) {
-      const diff = check && budgetDifference(message, checked);
-      if (diff === undefined) throw new BatchSigningError("The wallet returned a changed selection. Review the transaction again. Nothing was submitted.");
+      const diff = check && walletDifference(message, checked);
+      if (diff === undefined) throw new BatchSigningError(
+        `The wallet returned a changed selection for transaction ${index + 1}. The instructions or accounts did not match. Nothing was submitted.`);
       changes.set(index, diff);
     }
     const signature = checked.signatures[0];
@@ -227,6 +269,10 @@ async function checkedRequest(wallet: SigningWallet, txs: VersionedTransaction[]
     }
     return checked;
   });
-  if (check && changes.size) await verifyBudgets(wallet, check, results, changes);
+  if (check && changes.size) {
+    const unique = new Set(results.map(tx => Buffer.from(tx.message.serialize()).toString("base64")));
+    if (unique.size !== results.length) throw new BatchSigningError("The wallet returned duplicate transactions. Nothing was submitted.");
+    await verifyChanges(wallet, check, results, changes);
+  }
   return results;
 }
