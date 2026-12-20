@@ -6,8 +6,15 @@
 /** Service fee destination. Shown publicly in the footer and before signing. */
 export const FEE_WALLET = "HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp";
 
-/** Service fee in basis points of the rent reclaimed in each transaction. 350 = 3.5%. */
+/** Service fee on recovered rent, standalone excess SOL and protocol rewards. */
 export const FEE_BPS = 350; // 3.5% — single source of truth, easy to change
+
+/** Charged once on swap proceeds, separately from the original account's rent. */
+export const SWAP_BPS = 300;
+export const SWAP_PERCENT_LABEL = (SWAP_BPS / 100) + "%";
+export const SWAP_MIN_USD = 0.08;
+export const GROUP_SWAP_MIN_USD = 0.05;
+export const SWAP_LIMIT = 20;
 
 /**
  * Referrals: share of the service fee (not extra) paid to the referrer, in
@@ -156,7 +163,7 @@ export const JUPITER_TOKENS_URL = "https://lite-api.jup.ag/tokens/v2/search";
 
 /** Community and footer links. Empty strings are hidden. */
 export const GITHUB_URL = process.env.NEXT_PUBLIC_GITHUB_URL ?? "";
-export const X_URL = process.env.NEXT_PUBLIC_X_URL || "https://x.com/solcleanupp";
+export const X_URL = process.env.NEXT_PUBLIC_X_URL || "https://x.com/solcleanupxyz";
 export const DISCORD_URL = process.env.NEXT_PUBLIC_DISCORD_URL || "https://discord.gg/BKNMf6gRj";
 
 export const solscanAccount = (address: string) => `https://solscan.io/account/${address}`;
