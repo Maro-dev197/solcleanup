@@ -12,7 +12,7 @@ import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
 import type { Job } from "@/lib/discover/review";
 import { prepareReview, reviewChange, type ReviewStep } from "@/lib/discover/prepareReview";
-import { BatchSigningError, claimMethods, WalletBlockedError } from "@/lib/walletBatch";
+import { BatchSigningError, claimMethods, WalletBlockedError, WalletSubmissionUnknownError } from "@/lib/walletBatch";
 import { approveSelection, requireCheck, ReviewError } from "@/lib/discover/transaction";
 import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { WalletProgressCard } from "@/components/app/ExecutingCard";
@@ -27,9 +27,10 @@ export function Review({ jobs, target, finish, onComplete }: {
   const adapter = useWallet();
   const { publicKey } = adapter;
   const { confirmNetworkFee, feeDialog, extraFee, resetFee } = useNetworkFeeReview(publicKey?.toBase58());
-  const { signTransaction, signAllTransactions } = claimMethods(adapter.wallet?.adapter, adapter);
+  const { signTransaction, signAllTransactions, sendCreator } = claimMethods(adapter.wallet?.adapter, adapter);
   const [steps, setSteps] = useState<ReviewStep[]>([]);
   const grouped = !!signAllTransactions && steps.length > 1;
+  const directCreator = !!sendCreator && steps.length === 1 && !!steps[0]?.preview.action.pumpCreator;
   const [prepared, setPrepared] = useState(0);
   const [error, setError] = useState("");
   const [blocked, setBlocked] = useState(false);
@@ -54,8 +55,10 @@ export function Review({ jobs, target, finish, onComplete }: {
     if (!publicKey || !matches || changed.current) return;
     const prepare = async () => {
       try {
-        requireCheck(signTransaction || signAllTransactions, "This selection needs a wallet that supports signing Solana v0 transactions.");
+        const needsSigning = "This selection needs a wallet that supports signing Solana v0 transactions.";
+        requireCheck(signTransaction || signAllTransactions || sendCreator, needsSigning);
         const result = await prepareReview(connection, publicKey, jobs, () => !ignore, (n) => { if (!ignore) setPrepared(n); });
+        requireCheck(signTransaction || signAllTransactions || (result.length === 1 && result[0]?.preview.action.pumpCreator), needsSigning);
         if (!ignore) setSteps(result);
       } catch (e) {
         if (!ignore) setError(e instanceof ReviewError ? e.message : "Couldn’t verify the full selection. Try again or rescan.");
@@ -63,7 +66,7 @@ export function Review({ jobs, target, finish, onComplete }: {
     };
     const start = setTimeout(() => void prepare(), 0);
     return () => { ignore = true; clearTimeout(start); };
-  }, [jobs, publicKey, matches, connection, retry, signTransaction, signAllTransactions]);
+  }, [jobs, publicKey, matches, connection, retry, signTransaction, signAllTransactions, sendCreator]);
 
   function refresh() {
     setSteps([]);
@@ -82,13 +85,17 @@ export function Review({ jobs, target, finish, onComplete }: {
       requireCheck(steps.every(({preview}) => !preview.action.expires || preview.action.expires > Date.now()),
         "A swap quote expired. Review the selection again.");
       const receipts: ClaimReceipt[] = [];
-      await approveSelection(connection, { publicKey, signTransaction, signAllTransactions, confirmNetworkFee },
+      await approveSelection(connection, { publicKey, signTransaction, signAllTransactions, sendCreator, confirmNetworkFee },
         steps.map((step) => step.preview), {
           current, broadcast: setSent, phase: setPhase,
-          confirmed(index, signature, adjustedFee) {
+          confirmed(index, signature, adjustedFee, confirmedNet) {
             const step = steps[index]!;
             const receipt = claimReceipt(step, index, signature);
             if (adjustedFee !== undefined) receipt.netLamports += step.preview.fee - adjustedFee;
+            if (confirmedNet !== undefined) {
+              receipt.netLamports = confirmedNet;
+              receipt.estimated = false;
+            }
             receipts.push(receipt);
             if (step.preview.action.minimumGain !== undefined || step.preview.action.credits?.length) rememberActivity(target, signature);
             setConfirmed((prev) => [...prev, signature]);
@@ -98,7 +105,7 @@ export function Review({ jobs, target, finish, onComplete }: {
         });
       if (current()) onComplete(receipts);
     } catch (e) {
-      setBlocked(e instanceof WalletBlockedError);
+      setBlocked(e instanceof WalletBlockedError || e instanceof WalletSubmissionUnknownError);
       setError(e instanceof ReviewError || e instanceof BatchSigningError ? e.message : isUserRejection(e) ? "Wallet request declined." :
         "Couldn’t verify confirmation. Check your wallet activity before trying again.");
     } finally {
@@ -157,7 +164,7 @@ export function Review({ jobs, target, finish, onComplete }: {
           }}
           lamports={change}
           rentFeeLamports={burns ? steps.reduce((sum, s) => sum + (s.preview.action.rentFee ?? 0), 0) : 0}
-          label={swaps ? "Minimum SOL change" : tokens || change <= 0 ? "Estimated SOL change" : "You'll receive"}
+          label={swaps ? "Minimum SOL change" : directCreator || tokens || change <= 0 ? "Estimated SOL change" : "You'll receive"}
           caption={tokens ? "Token payouts are separate" : caption}
         />
       </Modal>
@@ -188,7 +195,12 @@ export function Review({ jobs, target, finish, onComplete }: {
       </>}>
       {wrongWallet ? <p className="text-14 text-warn">Close this review and reconnect the scanned wallet.</p>
         : error ? <p role="alert" className="text-14 text-warn">{error} {submitted && "Check the transactions below and rescan for remaining items."}</p>
-        : <SelectionPreview grouped={grouped} steps={steps} />}
+        : <>
+          <SelectionPreview grouped={grouped} steps={steps} />
+          {directCreator && <p className="mt-2 text-12 text-mid">
+            Check the final network fee in Solflare. Approving sends this claim immediately.
+          </p>}
+        </>}
       {confirmed.map((sig, i) => (
         <a key={sig} className="mt-3 flex items-center gap-1 text-14 text-accent-ink" href={solscanTx(sig)} target="_blank" rel="noopener noreferrer">Confirmed {i + 1} · {shortAddress(sig)} <ArrowUpRight size={14} /></a>
       ))}
