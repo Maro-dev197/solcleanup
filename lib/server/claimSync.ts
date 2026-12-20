@@ -14,7 +14,8 @@
 import { Connection, PublicKey, type ConfirmedSignatureInfo, type ParsedInstruction, type ParsedTransactionWithMeta, type PartiallyDecodedInstruction } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@/lib/config";
 import { PUMP_AMM_PROGRAM_ID, PUMP_PROGRAM_ID } from "@/lib/pump";
-import { db, serverRpcUrl } from "./db";
+import { db } from "./db";
+import { historyConnection } from "./historyRpc";
 
 const METADATA_PROGRAM = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
 const BUBBLEGUM_PROGRAM = "BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY";
@@ -152,7 +153,7 @@ async function run(budgetMs: number): Promise<SyncResult> {
   const client = db();
   if (!client) return { added: 0, pending: 0, error: "Database isn't configured" };
   // Our own pacing below; web3.js's automatic retries can wait ~15 s and overrun the time limit.
-  const connection = new Connection(serverRpcUrl(), { commitment: "confirmed", disableRetryOnRateLimit: true });
+  const connection = historyConnection(true);
   const feeWallet = new PublicKey(FEE_WALLET);
 
   const newest = await client.from("fee_wallet_txs").select("signature").order("slot", { ascending: false }).limit(1).maybeSingle();
