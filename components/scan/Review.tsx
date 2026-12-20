@@ -18,6 +18,7 @@ import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { WalletProgressCard } from "@/components/app/ExecutingCard";
 import { BurnConfirm } from "@/components/app/BurnConfirm";
 import { SelectionPreview } from "./SelectionPreview";
+import { useNetworkFeeReview } from "./NetworkFeeReview";
 
 export function Review({ jobs, target, finish, onComplete }: {
   jobs: Job[]; target: string; finish: (refresh: boolean) => void; onComplete: (receipts: ClaimReceipt[]) => void;
@@ -25,6 +26,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   const { connection } = useConnection();
   const adapter = useWallet();
   const { publicKey } = adapter;
+  const { confirmNetworkFee, feeDialog, extraFee, resetFee } = useNetworkFeeReview(publicKey?.toBase58());
   const { signTransaction, signAllTransactions } = claimMethods(adapter.wallet?.adapter, adapter);
   const [steps, setSteps] = useState<ReviewStep[]>([]);
   const grouped = !!signAllTransactions && steps.length > 1;
@@ -73,18 +75,21 @@ export function Review({ jobs, target, finish, onComplete }: {
   async function sign(confirmBurn = false) {
     if (!matches || !publicKey || !steps.length || lock.current || confirmed.length || sent || error || (burns && !confirmBurn)) return;
     lock.current = true;
+    resetFee();
 
     const current = () => active.current && !changed.current;
     try {
       requireCheck(steps.every(({preview}) => !preview.action.expires || preview.action.expires > Date.now()),
         "A swap quote expired. Review the selection again.");
       const receipts: ClaimReceipt[] = [];
-      await approveSelection(connection, { publicKey, signTransaction, signAllTransactions },
+      await approveSelection(connection, { publicKey, signTransaction, signAllTransactions, confirmNetworkFee },
         steps.map((step) => step.preview), {
           current, broadcast: setSent, phase: setPhase,
-          confirmed(index, signature) {
+          confirmed(index, signature, adjustedFee) {
             const step = steps[index]!;
-            receipts.push(claimReceipt(step, index, signature));
+            const receipt = claimReceipt(step, index, signature);
+            if (adjustedFee !== undefined) receipt.netLamports += step.preview.fee - adjustedFee;
+            receipts.push(receipt);
             if (step.preview.action.minimumGain !== undefined || step.preview.action.credits?.length) rememberActivity(target, signature);
             setConfirmed((prev) => [...prev, signature]);
             setSent("");
@@ -136,9 +141,10 @@ export function Review({ jobs, target, finish, onComplete }: {
       </div>
     );
   }
+  if (feeDialog) return feeDialog;
   if (phase && !wrongWallet) {
     const accounts = jobs.reduce((sum, job) => sum + (job.accounts?.length ?? 0), 0);
-    const change = Number(reviewChange(steps));
+    const change = Number(reviewChange(steps)) - extraFee;
     const tokens = steps.some(({ preview }) => preview.action.credits?.length);
     const swaps = steps.some(({ preview }) => preview.action.expires);
     const caption = accounts ? "from " + plural(accounts, "account") : plural(steps.length, "transaction");
