@@ -3,6 +3,8 @@ import test from "node:test";
 import { AddressLookupTableAccount, ComputeBudgetProgram, type Connection, Keypair, type MessageV0, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { executePlan, makeBatches, type Plan, type SigningWallet } from "../lib/close";
 import { approveSelection, type Preview } from "../lib/discover/transaction";
+import { creatorBalances, creatorClaim } from "../lib/discover/creators";
+import { applyRewardFees } from "../lib/discover/rewardFees";
 import { sampleScan } from "../app/claim-demo/sample";
 import { claimMethods, claimSigningMethods, matchesReview, WalletBlockedError } from "../lib/walletBatch";
 import { CoinbaseWalletAdapter } from "@solana/wallet-adapter-coinbase";
@@ -561,7 +563,7 @@ test("wallet assertions stay signed and intact, other wallet edits stop the full
       f.connection.sendRawTransaction = async (raw, opts) => {
         if (f.confirmed.length === 1) {
           const message = VersionedTransaction.deserialize(new Uint8Array(raw)).message;
-          assert.equal(message.compiledInstructions.length, 2);
+          assert.deepEqual(message.compiledInstructions.map(ix => ix.data[0]), [2, 3, 5]);
           assert.ok(message.staticAccountKeys.at(-1)?.equals(program));
         }
         return send(raw, opts);
@@ -572,6 +574,139 @@ test("wallet assertions stay signed and intact, other wallet edits stop the full
       await assert.rejects(f.run(), /changed selection/);
       assert.ok(!f.log.includes("send"));
     }
+  }
+});
+
+test("Pump.fun creator claim quotes the budget up front and reviews only a verified wallet fee increase", async () => {
+  for (const mode of ["same", "approve", "cancel", "expired", "recipient", "bad quote", "failed simulation"]) {
+    const f = fixture(1);
+    const owner = f.wallet.publicKey;
+    const rpc = f.connection;
+    rpc.getMinimumBalanceForRentExemption = async () => 890880;
+    rpc.getMultipleAccountsInfo = async keys => keys.map((key, i) => i ? null : {
+      executable: false, owner: SystemProgram.programId, data: Buffer.alloc(0),
+      lamports: key.equals(owner) ? 1000000 : 890880 + 713461,
+    });
+    const item = (await creatorBalances(rpc, owner)).pumpCreator.items[0]!;
+    const action = await applyRewardFees(rpc, owner, await creatorClaim(rpc, owner, "pumpCreator", item), [item]);
+    assert.equal(action.rewardFees![0]!.lamports, 24971n);
+    f.previews[0] = { action, change: 683490, fee: 5000 };
+    const repriced = (tx: VersionedTransaction) => tx.message.compiledInstructions.some(ix =>
+      ix.data.length === 9 && ix.data[0] === 3 && ix.data[1] !== 0);
+    rpc.getFeeForMessage = async message => ({ context: { slot: 1 },
+      value: mode !== "bad quote" && repriced(new VersionedTransaction(message)) ? 45000 : 5000 });
+    rpc.simulateTransaction = (async (tx: VersionedTransaction) => {
+      assert.ok(tx.signatures.every(sig => sig.every(byte => byte === 0)));
+      const higher = repriced(tx);
+      return { value: { err: higher && mode === "failed simulation" ? "failed" : null,
+        accounts: [{ lamports: higher ? 1643490 : 1683490 }] } };
+    }) as unknown as Connection["simulateTransaction"];
+    const sign = f.wallet.signTransaction!;
+    let approved: Uint8Array | undefined;
+    f.wallet.signTransaction = async tx => {
+      const m = tx.message;
+      assert.equal(m.version, 0);
+      assert.deepEqual(m.compiledInstructions.slice(0, 2).map(ix => ix.data[0]), [2, 3]);
+      const price = m.compiledInstructions[1]!;
+      if (mode !== "same") price.data = ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 100000 }).data;
+      if (mode === "recipient") m.compiledInstructions.at(-1)!.accountKeyIndexes[1] = 0;
+      phantomLayout(m);
+      const signed = await sign(tx);
+      approved = signed.serialize();
+      return signed;
+    };
+    const send = rpc.sendRawTransaction;
+    rpc.sendRawTransaction = async (raw, options) => {
+      assert.deepEqual(raw, approved);
+      return send(raw, options);
+    };
+    let reviews = 0;
+    f.wallet.confirmNetworkFee = async changes => {
+      reviews++;
+      assert.deepEqual(changes, [{ index: 0, before: 5000, after: 45000, net: 643490 }]);
+      if (mode === "expired") f.expire();
+      return mode !== "cancel";
+    };
+    const success = mode === "same" || mode === "approve";
+    if (success) await f.run();
+    else await assert.rejects(f.run(), /changed selection|wasn’t approved|expired|verify the wallet/);
+    assert.equal(reviews, Number(["approve", "cancel", "expired"].includes(mode)));
+    assert.equal(f.log.filter(x => x === "send").length, Number(success), mode);
+    assert.equal(f.log.filter(x => x === "single").length, 1);
+  }
+});
+
+test("a grouped swap still needs the temporary signer and adequate proceeds after wallet pricing", async () => {
+  for (const mode of ["approve", "below minimum", "changed transfer", "no consent"]) {
+    const f = fixture(2);
+    const temp = Keypair.generate();
+    const preview = f.previews[1]!;
+    const owner = f.wallet.publicKey;
+    preview.action = { ...preview.action, signer: temp, expires: Date.now() + 30000, swapRentLamports: 100,
+      minimumGain: mode === "below minimum" ? 5500n : 6000n,
+      instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: 800000 }),
+        SystemProgram.transfer({ fromPubkey: temp.publicKey, toPubkey: owner, lamports: 1 })] };
+    const sign = f.wallet.signAllTransactions!;
+    f.wallet.signAllTransactions = async items => {
+      const msg = items[1]!.message;
+      msg.compiledInstructions[1]!.data = ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1000 }).data;
+      if (mode === "changed transfer") msg.compiledInstructions[2]!.data[4] = 2;
+      return sign(items);
+    };
+    f.connection.getFeeForMessage = async m => ({ context: { slot: 1 }, value: m.compiledInstructions[1]!.data[1] ? 5800 : 5000 });
+    if (mode !== "no consent") f.wallet.confirmNetworkFee = async changes => {
+      assert.deepEqual(changes, [{ index: 1, before: 5000, after: 5800, net: 200 }]);
+      return true;
+    };
+    if (mode === "approve") {
+      await f.run();
+      assert.deepEqual(f.confirmed, [0, 1]);
+    } else {
+      await assert.rejects(f.run(), /proceeds|changed selection|wasn’t approved/);
+      assert.ok(!f.log.includes("send"));
+    }
+  }
+});
+
+test("the same verified network price change works on rent and stranded SOL, with a fresh authority check", async () => {
+  for (const mode of ["rent", "stranded", "authority changed"]) {
+    const f = fixture(1);
+    const owner = f.wallet.publicKey;
+    const sign = f.wallet.signTransaction!;
+    f.wallet.signTransaction = async tx => {
+      tx.message.compiledInstructions[1]!.data = ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 20000 }).data;
+      return sign(tx);
+    };
+    const fee = mode === "rent" ? 6200 : 13000;
+    f.connection.getFeeForMessage = async m => ({ context: { slot: 1 }, value: m.compiledInstructions[1]!.data[1] ? fee : 5000 });
+    let accepted = 0;
+    f.wallet.confirmNetworkFee = async changes => {
+      assert.equal(changes[0]!.after, fee);
+      accepted++;
+      return true;
+    };
+    if (mode === "rent") {
+      const batch = makeBatches(sampleScan.result.accounts.slice(0, 2), owner)[0]!;
+      const ready = [{ ...batch, computeUnitLimit: 60000, priorityMicroLamports: 10000,
+        networkFeeLamports: 5600, instructionCount: 5, simulationError: null }];
+      const [result] = await executePlan(f.connection, f.wallet, { ready } as Plan, () => {});
+      assert.ok(result?.ok);
+      assert.equal(result.netLamports, batch.rentLamports - batch.feeLamports - fee);
+    } else {
+      let reads = 0;
+      f.previews[0]!.change = 15000;
+      f.previews[0]!.action = {
+        kind: "stranded", title: "Recover stranded SOL", details: [], minimumGain: 20000n,
+        requirePositiveNet: true, instructions: [SystemProgram.transfer({ fromPubkey: owner, toPubkey: Keypair.generate().publicKey, lamports: 10 })],
+        recheck: async () => { if (++reads > 1 && mode === "authority changed") throw new Error("Authority changed"); },
+      };
+      f.connection.simulateTransaction = (async () => ({ value: { err: null, accounts: [{ lamports: 115000 }] } })) as unknown as Connection["simulateTransaction"];
+      if (mode === "authority changed") await assert.rejects(f.run(), /Authority changed/);
+      else await f.run();
+      assert.equal(reads, 2);
+    }
+    assert.equal(accepted, 1);
+    assert.equal(f.log.filter(x => x === "send").length, Number(mode !== "authority changed"));
   }
 });
 
