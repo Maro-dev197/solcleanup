@@ -82,6 +82,7 @@ function rentJobs(connection: Connection, owner: PublicKey, accounts: ScannedAcc
         minimumGain: BigInt(ready.rentLamports - ready.feeLamports) + (payout?.net.lamports ?? 0n),
         rewardFees: payout ? [payout.fee] : undefined,
         rentFee: ready.feeLamports,
+        closeCount: ready.accounts.reduce((n, account) => n + (account.kind === "cnft" ? 0 : 1 + (account.nft?.sources.length ?? 0)), 0),
         instructions: buildInstructions(owner, ready, ready.computeUnitLimit, ready.priorityMicroLamports),
         details: [
           ...(cashback ? [["Pump.fun cashback", sol(cashback)] as [string, string]] : []),
