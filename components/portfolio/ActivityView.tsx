@@ -319,7 +319,7 @@ export function ActivityView({ wallet, rows, busy, price, notice, retry }: Props
           <span className="font-mono text-12 text-meta" title={wallet}>
             {shortAddress(wallet, 5)}
           </span>
-          {!!claims.length && !notice && <ShareCard portfolio lamports={totalReceived} count={claims.length} />}
+          <ShareCard portfolio limited={busy || !!notice} lamports={totalReceived} count={claims.length} />
         </div>
       </header>
       <div className={styles.overview}>
@@ -341,7 +341,7 @@ export function ActivityView({ wallet, rows, busy, price, notice, retry }: Props
             {price && rows && (claims.length > 0 || (!busy && !notice))
               ? "≈ " + formatUsd((totalReceived / 1e9) * price) + " · "
               : ""}
-            All time
+            {claims.length && (busy || notice) ? "Across " + plural(claims.length, "transaction") : "All time"}
           </p>
           {first ? (
             <ReclaimCurve points={claims} />
