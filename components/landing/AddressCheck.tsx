@@ -10,16 +10,18 @@
 import { useWallet } from "@solana/wallet-adapter-react";
 import type { PublicKey } from "@solana/web3.js";
 import { AnimatePresence, motion } from "framer-motion";
-import { Search } from "lucide-react";
+import { Check, Link2, Search } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useScan } from "@/hooks/useScan";
-import { parseAddress } from "@/lib/scan";
-import { summarize, type CheckSummary } from "@/lib/checkSummary";
-import { Button } from "@/components/ui/Button";
-import { CheckResult } from "./CheckResult";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import dynamic from "next/dynamic";
+import { loadScanner, useScan } from "@/hooks/useScan";
+import { parseAddress } from "@/lib/address";
+import type { CheckSummary } from "@/lib/checkSummary";
+import { Button, buttonClass } from "@/components/ui/Button";
+import { XIcon } from "@/components/ui/SocialIcons";
 import { ScanProgress } from "@/components/app/ScanProgress";
-import { Reveal } from "@/components/ui/Reveal";
+const StrandedCard = dynamic(() => import("@/components/scan/Stranded").then((m) => m.StrandedCard));
+const CheckResult = dynamic(() => import("./CheckResult").then((m) => m.CheckResult));
 
 interface Props {
   /** Address of a /check/[address] page. */
@@ -31,11 +33,11 @@ interface Props {
 export function AddressCheck({ address, initial = null }: Props) {
   const router = useRouter();
   const [value, setValue] = useState(address ?? "");
-  // Scan in the browser only when the server didn't (or there's no address yet).
-  const [target, setTarget] = useState<PublicKey | null>(() => (address && !initial ? parseAddress(address) : null));
+  // Shared links hydrate the cached rent summary, then check live rewards in the browser.
+  const [target, setTarget] = useState<PublicKey | null>(() => (address ? parseAddress(address) : null));
   const [invalid, setInvalid] = useState(false);
   const [copied, setCopied] = useState(false);
-  const { state, scan } = useScan(target, { auto: true });
+  const { state, scan } = useScan(target, { scope: "scan" });
   const { publicKey } = useWallet();
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -55,6 +57,7 @@ export function AddressCheck({ address, initial = null }: Props) {
       return;
     }
     setInvalid(false);
+    setCopied(false);
     // Scan right here in the browser, with live progress, and put the shareable
     // link in the address bar without a server round trip. The server-rendered
     // /check/<address> page is for links opened or unfurled elsewhere.
@@ -76,30 +79,32 @@ export function AddressCheck({ address, initial = null }: Props) {
     }
   };
 
-  const scanned = state.status === "done" ? state.result : null;
-  const result = useMemo(() => (scanned ? summarize(scanned) : state.status === "idle" ? initial : null), [scanned, state.status, initial]);
+  const estimate = state.status === "done" && target?.toBase58() === state.result.owner ? state.estimate : undefined;
+  const result = estimate?.summary ?? (state.status === "idle" && target && address === target.toBase58() ? initial : null);
   const isOwnWallet = !!(publicKey && result && publicKey.toBase58() === result.owner);
   const scanningAddress = target?.toBase58() ?? address;
 
   return (
     <section id="check" className="mx-auto w-full max-w-[1200px] scroll-mt-24 px-6" aria-labelledby="check-title">
-      <div className="grid gap-12 lg:grid-cols-[5fr_7fr] lg:gap-16">
-        <Reveal>
+      <div className="grid gap-12 lg:grid-cols-[5fr_7fr] lg:gap-16 [&>*]:min-w-0">
+        <div className="rise">
           <h1 id="check-title" className="heading text-32 font-medium text-hi md:text-48">
-            Check any wallet
+            Check any address
           </h1>
           <p className="mt-6 max-w-[440px] text-16 text-mid">
-            Paste a Solana address to see how much rent is waiting in it. Read-only — nothing to connect, nothing to sign.
+            Scan a wallet for rent, rewards and stranded SOL. Paste a mint, token account or multisig to see its excess SOL and who can withdraw it.
           </p>
-        </Reveal>
+          <p className="mt-3 text-14 text-meta">Read-only. No connection or signature needed.</p>
+        </div>
 
-        <Reveal delay={0.08}>
+        <div className="rise">
           <form onSubmit={submit} className="flex flex-col gap-2 sm:flex-row" noValidate>
             <label htmlFor="address" className="sr-only">
-              Solana wallet address
+              Solana wallet, mint, token account or multisig address
             </label>
             <input
               ref={inputRef}
+              onFocus={() => void loadScanner().catch(() => {})}
               id="address"
               name="address"
               inputMode="text"
@@ -107,9 +112,13 @@ export function AddressCheck({ address, initial = null }: Props) {
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
-              placeholder="Wallet address"
+              placeholder="Wallet, mint or token account"
               value={value}
               onChange={(e) => {
+                if (target) {
+                  setTarget(null);
+                  window.history.replaceState(null, "", "/check");
+                }
                 setValue(e.target.value);
                 setInvalid(false);
               }}
@@ -137,13 +146,39 @@ export function AddressCheck({ address, initial = null }: Props) {
               )}
               {state.status === "error" && (
                 <motion.p key="err" role="alert" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="rounded-2xl border border-line bg-raised p-6 text-14 text-mid">
-                  {state.message}.
+                  {state.message}
                 </motion.p>
+              )}
+              {state.status === "account" && target?.toBase58() === state.account.address && (
+                <div key={state.account.address}>
+                  <StrandedCard item={state.account} />
+                  {state.account.kind === "Mint" && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                      <Button variant="ghost" size="sm" onClick={() => void copyLink(state.account.address)}>
+                        {copied ? <Check size={16} /> : <Link2 size={16} />}
+                        {copied ? "Link copied" : "Copy share link"}
+                      </Button>
+                      <a
+                        className={buttonClass("secondary", "sm")}
+                        href={`https://twitter.com/intent/tweet?${new URLSearchParams({
+                          text: "I checked this Solana mint for stranded SOL on @solcleanupxyz.",
+                          url: shareUrl(state.account.address),
+                        })}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <XIcon /> Post on X
+                      </a>
+                    </div>
+                  )}
+                </div>
               )}
               {result && (
                 <CheckResult
                   key={`r-${result.scannedAt}`}
                   result={result}
+                  estimate={estimate}
+                  rewards={state.status === "done" ? state.rewards : undefined}
                   isOwnWallet={isOwnWallet}
                   copied={copied}
                   onCopy={() => void copyLink(result.owner)}
@@ -151,7 +186,7 @@ export function AddressCheck({ address, initial = null }: Props) {
               )}
             </AnimatePresence>
           </div>
-        </Reveal>
+        </div>
       </div>
     </section>
   );
