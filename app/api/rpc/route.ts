@@ -6,6 +6,7 @@
  * It holds no keys, forwards only read methods plus simulation/sending of
  * already-signed transactions, and returns 404 in production builds.
  */
+import { dlmmId, farms, kaminoId, positionV2 } from "@/lib/discover/programs";
 import { NextResponse } from "next/server";
 
 const UPSTREAM = "https://api.mainnet-beta.solana.com";
@@ -13,12 +14,14 @@ const ALLOWED = new Set([
   "getTokenAccountsByOwner",
   "getMultipleAccounts",
   "getBalance",
+  "getFeeForMessage",
   "getLatestBlockhash",
   "getRecentPrioritizationFees",
   "getMinimumBalanceForRentExemption",
   "simulateTransaction",
   "sendTransaction",
   "getSignatureStatuses",
+  "getTransaction",
   "getBlockHeight",
   "getAccountInfo",
   // DAS (compressed NFTs). The public RPC doesn't serve these; they fail cleanly and cNFTs are skipped.
@@ -34,6 +37,20 @@ export async function POST(req: Request) {
   const calls = Array.isArray(body) ? body : [body];
   for (const c of calls) {
     const method = typeof c === "object" && c !== null ? (c as { method?: unknown }).method : undefined;
+    if (method === "getProgramAccounts") {
+      const program = c.params?.[0];
+      const filters = c.params?.[1]?.filters;
+      const match = filters?.[1]?.memcmp;
+      if (Array.isArray(filters) && filters.length === 2 && typeof match?.bytes === "string" &&
+          /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(match.bytes)) {
+        const size = filters[0]?.dataSize;
+        if (program === "Stake11111111111111111111111111111111111111" && size === 200 && match.offset === 44) continue;
+        if (program === kaminoId && size === 920 && match.offset === 48) continue;
+        if (farms.some((f) => f.program === program && size === f.size && match.offset === f.offset)) continue;
+        const tag = filters[0]?.memcmp;
+        if (program === dlmmId && tag?.offset === 0 && tag.bytes === positionV2 && match.offset === 40) continue;
+      }
+    }
     if (typeof method !== "string" || !ALLOWED.has(method)) {
       return NextResponse.json({ jsonrpc: "2.0", id: null, error: { code: -32601, message: "Method not allowed by dev proxy" } }, { status: 400 });
     }
