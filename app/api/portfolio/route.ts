@@ -10,13 +10,13 @@
 import { NextResponse } from "next/server";
 import {
   type ConfirmedSignatureInfo,
-  Connection,
+  type Connection,
   PublicKey,
   type ParsedInstruction,
   type ParsedTransactionWithMeta,
   type PartiallyDecodedInstruction,
 } from "@solana/web3.js";
-import { serverRpcUrl } from "@/lib/server/db";
+import { historyConnection } from "@/lib/server/historyRpc";
 import { LIMITS, rateLimit } from "@/lib/server/rateLimit";
 import { FEE_WALLET } from "@/lib/config";
 import { TOKEN_METADATA_PROGRAM_ID } from "@/lib/nft";
@@ -40,27 +40,37 @@ const FEE_REFRESH_MS = 15_000;
 
 type Ix = ParsedInstruction | PartiallyDecodedInstruction;
 
-const connection = () => new Connection(serverRpcUrl(), "confirmed");
-
 /* ---------- fee wallet index (all SolCleanup claims), refreshed incrementally ---------- */
 
 const feeIndex = { sigs: new Set<string>(), newest: null as string | null, oldestTime: Number.POSITIVE_INFINITY, at: 0 };
 
+let refreshing: Promise<void> | undefined;
+
 async function refreshFeeIndex(c: Connection) {
   if (Date.now() - feeIndex.at < FEE_REFRESH_MS && feeIndex.newest) return;
+  refreshing ??= readFeePages(c).finally(() => { refreshing = undefined; });
+  return refreshing;
+}
+
+async function readFeePages(c: Connection) {
   const fee = new PublicKey(FEE_WALLET);
+  // Keep the previous cursor until every page succeeds. Advancing on page
+  // one would permanently skip the rest of the history after an RPC failure.
+  const until = feeIndex.newest ?? undefined;
+  let newest = feeIndex.newest;
   let before: string | undefined;
   for (;;) {
-    const page: ConfirmedSignatureInfo[] = await c.getSignaturesForAddress(fee, { limit: PAGE, before, until: feeIndex.newest ?? undefined }, "confirmed");
+    const page: ConfirmedSignatureInfo[] = await c.getSignaturesForAddress(fee, { limit: PAGE, before, until }, "confirmed");
     if (page.length === 0) break;
     for (const s of page) {
       feeIndex.sigs.add(s.signature);
       if (s.blockTime) feeIndex.oldestTime = Math.min(feeIndex.oldestTime, s.blockTime);
     }
-    if (before === undefined) feeIndex.newest = page[0]?.signature ?? feeIndex.newest;
+    if (before === undefined) newest = page[0]?.signature ?? newest;
     if (page.length < PAGE) break;
     before = page[page.length - 1]?.signature;
   }
+  feeIndex.newest = newest;
   feeIndex.at = Date.now();
 }
 
@@ -107,8 +117,8 @@ export async function GET(req: Request) {
   const hit = walletCache.get(key);
   if (hit && Date.now() - hit.at < WALLET_CACHE_MS) return NextResponse.json({ claims: hit.claims });
 
-  const c = connection();
   try {
+    const c = historyConnection();
     await refreshFeeIndex(c);
     if (feeIndex.sigs.size === 0) return NextResponse.json({ claims: [] });
 
@@ -119,7 +129,7 @@ export async function GET(req: Request) {
       const page = await c.getSignaturesForAddress(wallet, { limit: PAGE, before }, "confirmed");
       for (const s of page) if (!s.err && feeIndex.sigs.has(s.signature)) matches.push(s.signature);
       const last = page[page.length - 1];
-      if (page.length < PAGE || !last || (last.blockTime ?? 0) < feeIndex.oldestTime) break;
+      if (page.length < PAGE || !last || (last.blockTime != null && Number.isFinite(feeIndex.oldestTime) && last.blockTime < feeIndex.oldestTime)) break;
       before = last.signature;
     }
 
@@ -129,7 +139,8 @@ export async function GET(req: Request) {
       while (next < matches.length) {
         const sig = matches[next++];
         if (!sig) continue;
-        const tx = await c.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" }).catch(() => null);
+        const tx = await c.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
+        if (!tx) throw new Error("Incomplete transaction history");
         const claim = readClaim(key, sig, tx);
         if (claim) claims.push(claim);
       }
@@ -138,8 +149,7 @@ export async function GET(req: Request) {
     claims.sort((a, b) => b.time - a.time);
     walletCache.set(key, { at: Date.now(), claims });
     return NextResponse.json({ claims });
-  } catch (e) {
-    console.error("[portfolio]", e);
+  } catch {
     return NextResponse.json({ error: "Couldn't read this wallet's history right now" }, { status: 502 });
   }
 }
