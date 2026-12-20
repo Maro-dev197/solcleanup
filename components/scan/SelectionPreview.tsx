@@ -89,7 +89,7 @@ export function SelectionPreview({ steps, compact = false, demo = false, grouped
       {tokenPayout && <p className="mt-2">Token payouts are separate. The SOL estimate includes deposits for new receiving accounts.</p>}
       {steps.length > 1 && <p className="mt-2">{demo ? "One demo approval for all transactions." :
         grouped ? "One wallet request. Transactions confirm separately." :
-        "Your wallet requires separate approvals. Confirmed transactions are final."}</p>}
+        `${steps.length} wallet approvals, one per transaction. Confirmed transactions are final.`}</p>}
     </div>
   );
 }
