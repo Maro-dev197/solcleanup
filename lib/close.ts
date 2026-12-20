@@ -8,7 +8,7 @@
  *      Token-2022 with withheld fees only] + closeAccount; or, for a pump.fun
  *      reward account, pump.fun's close_user_volume_accumulator
  *      (owner = user, destination = user; at most 22 slots, a burn costs 3)
- *   4. SystemProgram.transfer → FEE_WALLET (floor(rent × FEE_BPS / 10 000))
+ *   4. SystemProgram.transfer → FEE_WALLET (rent fee plus any paired cashback fee)
  *      With a referrer, the same fee is split: the referrer's share (basis points of the fee) goes
  *      to the referrer in a second transfer. The user pays the same total.
  *
@@ -26,10 +26,11 @@ import {
   VersionedTransaction,
   type ParsedAccountData,
 } from "@solana/web3.js";
-import { createClosePumpRewardsInstruction, recheckPumpRewards } from "./pump";
+import { createClosePumpRewardsInstruction, nativeCashbackInstruction, recheckPumpRewards } from "./pump";
 import { createBurnCheckedInstruction, createCloseAccountInstruction, createHarvestWithheldTokensToMintInstruction } from "@solana/spl-token";
 import {
   BURN_SLOT_COST,
+  GROUP_SWAP_MIN_USD,
   CU_PADDING_FLAT,
   CU_PADDING_PER_CLOSE,
   CU_PADDING_RATIO,
@@ -48,16 +49,21 @@ import {
   WALLET_GUARD_BYTES_PER_CLOSE,
   VALUE_THRESHOLD_USD,
 } from "./config";
+import { mustPreserve, rewardFeeFor } from "./cleanup";
+import { fetchPrices } from "./market";
+import { BatchSigningError, signBatch } from "./walletBatch";
 import { decodeError, isUserRejection } from "./errors";
 import { feeFor, type ScannedAccount } from "./scan";
 import { createBurnNftInstruction } from "./nft";
 import { createBurnCnftInstruction, fetchCnftProof } from "./cnft";
 
 export interface Batch {
+  /** Use the program defaults if the two optional budget instructions would force a split. */
+  defaultBudget?: boolean;
   index: number;
   accounts: ScannedAccount[];
   rentLamports: number;
-  /** Total service fee the user pays (unchanged by referrals). */
+  /** Rent fee only. Paired cashback is quoted separately. */
   feeLamports: number;
   /** Referrer wallet receiving part of the fee, if any. */
   referrer?: string;
@@ -120,6 +126,7 @@ export interface ExecutionProgress {
   phase: "preparing" | "signing" | "sending" | "done";
   batchIndex: number;
   batchCount: number;
+  grouped?: boolean;
   closedAccounts: number;
   recoveredLamports: number;
   outcomes: BatchOutcome[];
@@ -148,7 +155,7 @@ const MAX_TX_BYTES = 1232;
  * Largest transaction we build for these accounts: the hard limit minus room for
  * the guard instructions the wallet adds, which grow with each account closed.
  */
-const txByteBudget = (slice: ScannedAccount[]): number =>
+export const txByteBudget = (slice: ScannedAccount[]): number =>
   MAX_TX_BYTES -
   Math.max(TX_BYTES_HEADROOM, WALLET_GUARD_BASE_BYTES + WALLET_GUARD_BYTES_PER_CLOSE * rentSources(slice).length);
 const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
@@ -160,14 +167,21 @@ const toBatch = (slice: ScannedAccount[], index: number, referral?: Referral): B
     referral?.wallet,
   );
 
-/** Serialized size of a batch's transaction, or Infinity if it can't be built yet (e.g. cNFT proof not fetched). */
-function txSize(owner: PublicKey, slice: ScannedAccount[], referral?: Referral): number {
-  try {
-    const ixs = buildInstructions(owner, toBatch(slice, 0, referral), 1_400_000, PRIORITY_FEE_MAX);
-    return compile(owner, ixs, DUMMY_BLOCKHASH).serialize().length;
-  } catch {
-    return Number.POSITIVE_INFINITY;
-  }
+/** Measure the real message, keeping the same guard space even for a compact claim. */
+function fitBatch(owner: PublicKey, batch: Batch, reservedBytes: number): Batch | null {
+  const budget = txByteBudget(batch.accounts) - reservedBytes;
+  const fits = (b: Batch) => {
+    try {
+      const ixs = buildInstructions(owner, b, CU_SIMULATION_LIMIT, PRIORITY_FEE_MAX);
+      return compile(owner, ixs, DUMMY_BLOCKHASH).serialize().length <= budget;
+    } catch {
+      return false;
+    }
+  };
+  if (fits(batch)) return batch;
+  if (!batch.accounts.some((a) => a.pump?.cashbackLamports)) return null;
+  const compact = { ...batch, defaultBudget: true };
+  return fits(compact) ? compact : null;
 }
 
 /**
@@ -177,7 +191,7 @@ function txSize(owner: PublicKey, slice: ScannedAccount[], referral?: Referral):
  * its own still goes alone).
  * Without an owner (UI estimates) only the slot cap applies.
  */
-export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, referral?: Referral): Batch[] {
+export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, referral?: Referral, reservedBytes = 0): Batch[] {
   const closable = accounts.filter((a) => a.closable);
   const groups: ScannedAccount[][] = [];
   let current: ScannedAccount[] = [];
@@ -185,7 +199,7 @@ export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, refer
   for (const a of closable) {
     const tooMany = used + slotCost(a) > MAX_CLOSES_PER_TX;
     const next = [...current, a];
-    const tooBig = owner !== undefined && current.length > 0 && txSize(owner, next, referral) > txByteBudget(next);
+    const tooBig = owner !== undefined && current.length > 0 && !fitBatch(owner, toBatch(next, 0, referral), reservedBytes);
     if ((tooMany || tooBig) && current.length > 0) {
       groups.push(current);
       current = [];
@@ -195,7 +209,10 @@ export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, refer
     used += slotCost(a);
   }
   if (current.length > 0) groups.push(current);
-  return groups.map((g, i) => toBatch(g, i, referral));
+  return groups.map((g, i) => {
+    const batch = toBatch(g, i, referral);
+    return owner ? fitBatch(owner, batch, reservedBytes) ?? batch : batch;
+  });
 }
 
 /** Number of burn instructions in a batch. */
@@ -208,7 +225,7 @@ export function buildInstructions(
   computeUnitLimit: number,
   priorityMicroLamports: number,
 ): TransactionInstruction[] {
-  const ixs: TransactionInstruction[] = [
+  const ixs: TransactionInstruction[] = batch.defaultBudget ? [] : [
     ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnitLimit }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityMicroLamports }),
   ];
@@ -223,10 +240,12 @@ export function buildInstructions(
       continue;
     }
     if (a.kind === "pump" && a.pump) {
-      // pump.fun's own close_user_volume_accumulator; rent goes back to the user.
+      // Claim first, atomically. Only the reserve contributes to the rent fee.
+      if (a.pump.cashbackLamports) ixs.push(nativeCashbackInstruction(owner));
       ixs.push(createClosePumpRewardsInstruction(owner, a.address, a.pump));
       continue;
     }
+    if (mustPreserve(a)) throw new Error("This balance requires a swap and cannot be burned.");
     if (a.burn) {
       // Burn exactly the scanned balance. If it changed, burnChecked or the
       // close fails and the whole transaction reverts, fee included.
@@ -261,8 +280,13 @@ export function buildInstructions(
   // Fee is computed from this batch's rent only, using the same function the UI shows.
   const fee = Math.floor((batch.rentLamports * FEE_BPS) / 10_000);
   const referral = batch.referrer ? Math.min(fee, batch.referralLamports) : 0;
-  if (fee - referral > 0) {
-    ixs.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: feeWallet, lamports: fee - referral }));
+  // Paired Pump cashback is excluded from rent. Include its own fee once in
+  // the same transfer so the message size and rent referral stay unchanged.
+  const cashbackFee = batch.accounts.reduce((sum, a) => sum +
+    (a.kind === "pump" ? rewardFeeFor(BigInt(a.pump?.cashbackLamports ?? 0)) : 0n), 0n);
+  const service = BigInt(fee - referral) + cashbackFee;
+  if (service > 0n) {
+    ixs.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: feeWallet, lamports: service }));
   }
   if (batch.referrer && referral > 0) {
     ixs.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: new PublicKey(batch.referrer), lamports: referral }));
@@ -432,8 +456,8 @@ export async function planClose(
     simulated.push({
       ...batch,
       computeUnitLimit: cu,
-      priorityMicroLamports: priority,
-      networkFeeLamports: networkFeeFor(cu, priority),
+      priorityMicroLamports: batch.defaultBudget ? 0 : priority,
+      networkFeeLamports: networkFeeFor(cu, batch.defaultBudget ? 0 : priority),
       simulationError: result.error,
       instructionCount: buildInstructions(owner, batch, cu, priority).length,
     });
@@ -482,11 +506,13 @@ export async function preflightCheck(
   const ownerStr = owner.toBase58();
   // cNFTs have no token account; their proof is checked by simulation instead.
   // pump.fun reward accounts aren't token accounts: re-read and re-check them on their own.
-  const pumpProblems = await recheckPumpRewards(connection, owner, accounts.filter((a) => a.kind === "pump").map((a) => a.address));
+  const pumpProblems = await recheckPumpRewards(connection, owner, accounts.filter((a) => a.kind === "pump"));
   for (const a of accounts) {
     const reason = a.kind === "pump" ? pumpProblems.get(a.address) : undefined;
     if (reason) offenders.push({ account: a, uiAmount: 0, valueUsd: null, reason });
   }
+  const burnMints = accounts.filter((a) => a.kind === "token" && a.burn).map((a) => a.mint);
+  const prices = burnMints.length ? await fetchPrices(burnMints) : new Map<string, number>();
   const tokenAccounts = accounts.filter((a) => a.kind !== "cnft" && a.kind !== "pump");
   for (let i = 0; i < tokenAccounts.length; i += 100) {
     const slice = tokenAccounts.slice(i, i + 100);
@@ -517,7 +543,12 @@ export async function preflightCheck(
       } else if (!acct.harvest && acct.kind === "token" && hasWithheldFees(inf)) {
         offenders.push({ account: acct, uiAmount: ui, valueUsd: null, reason: "Now holds withheld transfer fees: rescan to include them" });
       } else if (acct.burn) {
-        if (ta.amount !== acct.amountRaw) {
+        const price = prices.get(acct.mint);
+        if (acct.kind === "token" && (mustPreserve(acct) || (price !== undefined && acct.uiAmount * price >= GROUP_SWAP_MIN_USD))) {
+          offenders.push({ account: acct, uiAmount: ui, valueUsd: acct.valueUsd, reason: "Balance protected. Rescan to review swap options." });
+        } else if (acct.kind === "token" && acct.priceUsd !== null && price === undefined) {
+          offenders.push({ account: acct, uiAmount: ui, valueUsd: acct.valueUsd, reason: "Price could not be rechecked. Try again." });
+        } else if (ta.amount !== acct.amountRaw) {
           offenders.push({ account: acct, uiAmount: ui, valueUsd: null, reason: "Balance changed since the scan" });
         }
       } else if (ta.amount !== "0") {
@@ -553,12 +584,14 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Resolves with the signature and the transaction error (null on success).
  * Throws "expired" once the blockhash can no longer land.
  */
-async function sendAndConfirm(
+export async function sendAndConfirm(
   connection: Connection,
   raw: Uint8Array,
   lastValidBlockHeight: number,
+  onBroadcast?: (signature: string) => void,
 ): Promise<{ signature: string; err: unknown }> {
   const signature = await connection.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 0 });
+  onBroadcast?.(signature);
   let lastSend = Date.now();
   let lastHeightCheck = 0;
   for (;;) {
@@ -577,7 +610,7 @@ async function sendAndConfirm(
         // One last look in case it landed in the final slot.
         const last = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
         if (last?.err) return { signature, err: last.err };
-        if (last?.confirmationStatus) return { signature, err: null };
+        if (last?.confirmationStatus === "confirmed" || last?.confirmationStatus === "finalized") return { signature, err: null };
         throw new Error("Transaction expired: block height exceeded");
       }
     }
@@ -585,23 +618,14 @@ async function sendAndConfirm(
   }
 }
 
-/**
- * Sign and send the ready batches, one transaction at a time:
- * fresh blockhash → rebuild → simulate → sign → send → confirm → next.
- * Each wallet prompt is one complete, self-contained transaction (compute
- * budget + closes + fee), never a bulk request. A batch that fails simulation
- * or on-chain is reported and the run continues. If the user rejects a
- * prompt, the run stops: confirmed batches stay done, the rest are reported as
- * not sent. A rejection before anything landed is rethrown so the UI can say
- * nothing happened.
- *
- * `signAllTransactions` is only a fallback for a wallet without `signTransaction`.
- */
+/** Keep individual transaction budgets and simulations. Ask for the signatures
+ * together when the adapter supports it, and confirm each result in order. */
 export async function executePlan(
   connection: Connection,
   wallet: SigningWallet,
   plan: Plan,
   onProgress: (p: ExecutionProgress) => void,
+  current: () => boolean = () => true,
 ): Promise<BatchOutcome[]> {
   const owner = wallet.publicKey;
   const outcomes: BatchOutcome[] = [];
@@ -621,7 +645,9 @@ export async function executePlan(
   });
 
   if (!wallet.signTransaction && !wallet.signAllTransactions) throw new Error("This wallet can't sign transactions");
-  if (!wallet.signTransaction) return executeAllAtOnce(connection, wallet, plan, onProgress);
+  if (!wallet.signTransaction || (total > 1 && wallet.signAllTransactions)) {
+    return executeAllAtOnce(connection, wallet, plan, onProgress, current);
+  }
   const signOne = wallet.signTransaction;
 
   emit("preparing", 1);
@@ -629,6 +655,13 @@ export async function executePlan(
     const batch = plan.ready[i];
     if (!batch) continue;
     const position = i + 1;
+
+    const burns = batch.accounts.filter((a) => a.kind === "token" && a.burn);
+    if (burns.length && (await preflightCheck(connection, owner, burns)).length) {
+      outcomes.push(failed(batch, "A token changed or its price couldn’t be verified. Scan again."));
+      emit("sending", position);
+      continue;
+    }
 
     // Rebuild with a fresh blockhash and simulate right before this prompt.
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
@@ -640,10 +673,12 @@ export async function executePlan(
       continue;
     }
 
+    if (!current()) break;
     emit("signing", position);
     let signed: VersionedTransaction;
     try {
       signed = await signOne(tx);
+      if (!current()) break;
     } catch (e) {
       // The user said no (or the wallet errored): stop here, keep what landed.
       if (isUserRejection(e) && !outcomes.some((o) => o.ok)) throw e;
@@ -679,86 +714,62 @@ export async function executePlan(
   return outcomes;
 }
 
-/** Fallback for wallets that only implement signAllTransactions: one prompt for every batch. */
+/** Every reviewed batch must still be valid before opening the wallet. */
 async function executeAllAtOnce(
   connection: Connection,
   wallet: SigningWallet,
   plan: Plan,
   onProgress: (p: ExecutionProgress) => void,
+  current: () => boolean,
 ): Promise<BatchOutcome[]> {
-  const owner = wallet.publicKey;
+  const { publicKey: owner } = wallet;
   const outcomes: BatchOutcome[] = [];
   const total = plan.ready.length;
   let closed = 0;
   let recovered = 0;
   const emit = (phase: ExecutionProgress["phase"], batchIndex: number) =>
-    onProgress({ phase, batchIndex, batchCount: total, closedAccounts: closed, recoveredLamports: recovered, outcomes: [...outcomes] });
+    onProgress({ phase, batchIndex, batchCount: total, grouped: true, closedAccounts: closed, recoveredLamports: recovered, outcomes: [...outcomes] });
 
-  emit("preparing", 0);
+  emit("preparing", 1);
+  if ((await preflightCheck(connection, owner, plan.ready.flatMap((b) => b.accounts))).length)
+    throw new BatchSigningError("Accounts changed. Scan again before signing.");
   const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
-
-  // Rebuild + re-simulate with the fresh blockhash.
-  const prepared: { batch: SimulatedBatch; tx: VersionedTransaction }[] = [];
+  const prepared: VersionedTransaction[] = [];
   for (const batch of plan.ready) {
     const tx = compile(owner, buildInstructions(owner, batch, batch.computeUnitLimit, batch.priorityMicroLamports), blockhash);
     const sim = await connection.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" });
-    if (sim.value.err) {
-      outcomes.push({
-        index: batch.index,
-        ok: false,
-        signature: null,
-        accounts: batch.accounts.length,
-        rentLamports: batch.rentLamports,
-        feeLamports: batch.feeLamports,
-        error: decodeError(sim.value.err, sim.value.logs ?? undefined),
-      });
-    } else {
-      prepared.push({ batch, tx });
-    }
+    if (sim.value.err) throw new BatchSigningError("A transaction failed simulation. Rescan before signing.");
+    prepared.push(tx);
   }
-  if (prepared.length === 0 || !wallet.signAllTransactions) {
-    emit("done", total);
-    return outcomes;
-  }
-
-  emit("signing", 0);
-  const signed = await wallet.signAllTransactions(prepared.map((p) => p.tx));
-
-  for (let i = 0; i < prepared.length; i++) {
-    const p = prepared[i];
-    const tx = signed[i];
-    if (!p || !tx) continue;
+  const valid = async () => await connection.getBlockHeight("confirmed") <= lastValidBlockHeight && current();
+  if (!await valid()) throw new BatchSigningError("Wallet changed or request expired. Rescan before signing.");
+  emit("signing", 1);
+  const signed = await signBatch(wallet, prepared);
+  for (const [i, batch] of plan.ready.entries()) {
     emit("sending", i + 1);
     let signature: string | null = null;
     try {
-      const sent = await sendAndConfirm(connection, tx.serialize(), lastValidBlockHeight);
-      signature = sent.signature;
+      if (!await valid()) throw new BatchSigningError("Wallet changed or request expired. Rescan for remaining accounts.");
+      const sent = await sendAndConfirm(connection, signed[i]!.serialize(), lastValidBlockHeight, (sig) => { signature = sig; });
       if (sent.err) throw sent.err;
-      closed += p.batch.accounts.length;
-      recovered += p.batch.rentLamports - p.batch.feeLamports;
+      closed += batch.accounts.length;
+      recovered += batch.rentLamports - batch.feeLamports;
       outcomes.push({
-        index: p.batch.index,
-        ok: true,
-        signature,
-        accounts: p.batch.accounts.length,
-        rentLamports: p.batch.rentLamports,
-        feeLamports: p.batch.feeLamports,
+        index: batch.index, ok: true, signature: sent.signature,
+        accounts: batch.accounts.length, rentLamports: batch.rentLamports, feeLamports: batch.feeLamports,
       });
     } catch (e) {
-      outcomes.push({
-        index: p.batch.index,
-        ok: false,
-        signature,
-        accounts: p.batch.accounts.length,
-        rentLamports: p.batch.rentLamports,
-        feeLamports: p.batch.feeLamports,
-        error: decodeError(e),
-      });
+      for (const rest of plan.ready.slice(i)) {
+        outcomes.push({
+          index: rest.index, ok: false, signature: rest === batch ? signature : null,
+          accounts: rest.accounts.length, rentLamports: rest.rentLamports, feeLamports: rest.feeLamports,
+          error: rest === batch ? (e instanceof BatchSigningError ? e.message : "Couldn’t confirm. Check wallet activity before retrying.") : "Not sent",
+        });
+      }
+      break;
     }
     emit("sending", i + 1);
   }
-
-  outcomes.sort((a, b) => a.index - b.index);
   emit("done", total);
   return outcomes;
 }
