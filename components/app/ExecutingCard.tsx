@@ -88,7 +88,7 @@ type WalletProgress = Pick<ExecutionProgress, "phase" | "batchIndex" | "batchCou
   pendingSignature?: string;
 };
 
-const formatReturn = (value: number) => formatSol(value, value !== 0 && Math.abs(value) < 100_000 ? 9 : 4);
+const formatReturn = (value: number) => formatSol(value, value !== 0 && Math.abs(value) < 1_000_000 ? 9 : 4);
 
 export function WalletProgressCard({ progress: p, label, lamports, caption, demoControls, rentFeeLamports = 0 }: {
   progress: WalletProgress; label: string; lamports: number; caption: string; demoControls?: ReactNode; rentFeeLamports?: number;
