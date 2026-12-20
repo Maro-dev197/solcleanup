@@ -82,8 +82,8 @@ export function SelectionPreview({ steps, compact = false, demo = false, grouped
       {swaps.length > 0 && <p className="mb-2 text-12 text-mid">
         Swap minimum <span className="font-mono text-hi">{sol(proceeds)}</span> after the {SWAP_PERCENT_LABEL} swap fee, before rent and network costs.
       </p>}
-      {rewardFees.length > 0 && <p className="mb-2 max-h-14 overflow-y-auto [overflow-wrap:anywhere]">
-        SolCleanup reward fee · {FEE_PERCENT_LABEL} · <span className="font-mono text-hi">{rewardFees.join(" + ")}</span>
+      {rewardFees.length > 0 && <p className="mb-2 flex flex-wrap justify-between gap-x-3 [overflow-wrap:anywhere]">
+        SolCleanup reward fee <span className="font-mono text-hi">{rewardFees.join(" + ")}</span>
       </p>}
       <ReturnAmount label={label} change={change} />
       {tokenPayout && <p className="mt-2">Token payouts are separate. The SOL estimate includes deposits for new receiving accounts.</p>}
