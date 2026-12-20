@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ComputeBudgetProgram, type Connection, Keypair, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
+import { AddressLookupTableAccount, ComputeBudgetProgram, type Connection, Keypair, type MessageV0, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { executePlan, makeBatches, type Plan, type SigningWallet } from "../lib/close";
 import { approveSelection, type Preview } from "../lib/discover/transaction";
 import { sampleScan } from "../app/claim-demo/sample";
-import { claimSigningMethods, WalletBlockedError } from "../lib/walletBatch";
+import { claimSigningMethods, matchesReview, WalletBlockedError } from "../lib/walletBatch";
 
 // All keys are ephemeral and all RPC methods are local stubs.
 function fixture(count = 15) {
@@ -96,7 +96,7 @@ test("Phantom block after a confirmed item stops the selection without another r
 test("a single wallet returning an invalid signature cannot submit", async () => {
   const f = fixture(1);
   f.wallet.signTransaction = async tx => { tx.signatures[0]!.fill(1); return tx; };
-  await assert.rejects(f.run(), /changed selection/);
+  await assert.rejects(f.run(), /signature could not be verified/);
   assert.ok(!f.log.includes("send"));
 });
 
@@ -197,6 +197,112 @@ test("Phantom rent-only batches stop on a block or confirmation error and keep e
     assert.equal(f.log.filter(v => v === "send").length, mode === "success" ? 2 : 1);
     assert.ok(!f.log.some(v => v.startsWith("group-")));
   }
+});
+
+// The program key appears BETWEEN other read-only keys in confirmed Phantom
+// claims. Both the writable and read-only groups can change order.
+function phantomLayout(message: MessageV0) {
+  const keys = message.staticAccountKeys;
+  const writable = keys.slice(1).filter((_, i) => message.isAccountWritable(i + 1)).reverse();
+  const readonly = keys.slice(1).filter((_, i) => !message.isAccountWritable(i + 1)).reverse();
+  const program = new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+  readonly.splice(1, 0, program);
+  const next = [keys[0]!, ...writable, ...readonly];
+  const index = (i: number) => next.findIndex(k => k.equals(keys[i]!));
+  for (const ix of message.compiledInstructions) {
+    ix.programIdIndex = index(ix.programIdIndex);
+    ix.accountKeyIndexes = ix.accountKeyIndexes.map(index);
+  }
+  message.header.numReadonlyUnsignedAccounts++;
+  message.staticAccountKeys = next;
+  const programIdIndex = next.indexOf(program);
+  for (const target of [1, 2, 3, 4, 0]) {
+    message.compiledInstructions.push({
+      programIdIndex, accountKeyIndexes: [index(target)],
+      data: Buffer.from(target ? "06040203000001000000000000000000" : "0604030018311a00000000000403000001000000000000000000", "hex"),
+    });
+  }
+}
+
+test("four-account Phantom close preserves signed assertions and rejects changed recipients, privileges and instructions", async () => {
+  for (const mode of ["valid", "recipient", "privilege", "duplicate", "signer", "amount", "program", "blockhash", "extra"]) {
+    const f = fixture();
+    Object.assign(f.wallet, claimSigningMethods("Phantom", f.wallet));
+    const accounts = sampleScan.result.accounts.slice(0, 4);
+    const ready = makeBatches(accounts, f.wallet.publicKey).map(batch => ({
+      ...batch, computeUnitLimit: 60000, priorityMicroLamports: 10000, simulationError: null,
+      networkFeeLamports: 5000, instructionCount: 7,
+    }));
+    assert.equal(ready.length, 1);
+    const sign = f.wallet.signTransaction!;
+    let approved: Uint8Array | undefined;
+    f.wallet.signTransaction = async tx => {
+      const m = tx.message;
+      assert.equal(m.version, 0);
+      const transfer = m.compiledInstructions.at(-1)!;
+      phantomLayout(m);
+      if (mode === "recipient") transfer.accountKeyIndexes[1] = transfer.accountKeyIndexes[1] === 1 ? 2 : 1;
+      if (mode === "privilege") m.header.numReadonlyUnsignedAccounts--;
+      if (mode === "duplicate") m.staticAccountKeys[2] = m.staticAccountKeys[1]!;
+      if (mode === "signer") m.header.numReadonlySignedAccounts++;
+      if (mode === "amount") transfer.data[4] = transfer.data[4]! ^ 1;
+      if (mode === "program") transfer.programIdIndex = m.compiledInstructions[0]!.programIdIndex;
+      if (mode === "blockhash") m.recentBlockhash = f.wallet.publicKey.toBase58();
+      if (mode === "extra") m.compiledInstructions.push(transfer);
+      const signed = await sign(tx);
+      approved = signed.serialize();
+      return signed;
+    };
+    const send = f.connection.sendRawTransaction;
+    f.connection.sendRawTransaction = async (raw, options) => {
+      assert.deepEqual(raw, approved);
+      return send(raw, options);
+    };
+    const run = executePlan(f.connection, f.wallet, { ready } as Plan, () => {});
+    if (mode === "valid") {
+      const results = await run;
+      assert.equal(results[0]?.ok, true);
+      assert.equal(results[0]?.accounts, 4);
+      assert.equal(f.log.filter(v => v === "send").length, 1);
+    } else {
+      await assert.rejects(run, /changed selection/, mode);
+      assert.ok(!f.log.includes("send"), mode);
+    }
+    assert.equal(f.log.filter(v => v === "single").length, 1);
+  }
+});
+
+test("a guarded v0 lookup keeps the same table, index and destination", () => {
+  const payerKey = Keypair.generate().publicKey;
+  const destination = Keypair.generate().publicKey;
+  const table = new AddressLookupTableAccount({
+    key: Keypair.generate().publicKey,
+    state: {
+      deactivationSlot: 0xffffffffffffffffn, lastExtendedSlot: 0, lastExtendedSlotStartIndex: 0,
+      addresses: [destination, Keypair.generate().publicKey],
+    },
+  });
+  const message = new TransactionMessage({
+    payerKey, recentBlockhash: PublicKey.default.toBase58(),
+    instructions: [SystemProgram.transfer({ fromPubkey: payerKey, toPubkey: destination, lamports: 10 })],
+  }).compileToV0Message([table]);
+  const original = Buffer.from(message.serialize());
+  const tx = new VersionedTransaction(message);
+  message.staticAccountKeys.splice(1, 0, new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95"));
+  message.header.numReadonlyUnsignedAccounts++;
+  const transfer = message.compiledInstructions[0]!;
+  transfer.programIdIndex = 2;
+  transfer.accountKeyIndexes = [0, 3];
+  message.compiledInstructions.push({programIdIndex: 1, accountKeyIndexes: [3], data: Uint8Array.of(6, 4, 0)});
+  assert.ok(matchesReview(original, tx));
+  transfer.accountKeyIndexes = [0, 2];
+  assert.ok(!matchesReview(original, tx));
+  transfer.accountKeyIndexes = [0, 3];
+  message.addressTableLookups[0]!.writableIndexes[0] = 1;
+  assert.ok(!matchesReview(original, tx));
+  message.addressTableLookups[0]!.writableIndexes[0] = 0;
+  message.addressTableLookups[0]!.accountKey = Keypair.generate().publicKey;
+  assert.ok(!matchesReview(original, tx));
 });
 
 test("multiple rent-only batches also use a single request on other batch wallets", async () => {
