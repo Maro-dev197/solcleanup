@@ -79,20 +79,30 @@ function Connected({ wallet }: { wallet: string }) {
       snapshots.set(wallet, merged);
       setClaims(merged);
     }
-    async function read(view: "quick" | "refresh" | "rewards") {
+    async function read(view: "quick" | "refresh" | "rewards", retry = true): Promise<{ refresh?: boolean; partial?: boolean }> {
       const url = "/api/portfolio?wallet=" + encodeURIComponent(wallet) + "&view=" + view;
-      const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(view === "rewards" ? 26000 : 14500)]) });
-      const body = (await response.json()) as { claims?: PortfolioClaim[]; refresh?: boolean; partial?: boolean };
-      if (!response.ok || !Array.isArray(body.claims)) throw new Error("Incomplete claim history");
+      try {
+        const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(view === "rewards" ? 26000 : 16000)]) });
+        if (!response.ok && response.status < 500) retry = false;
+        const body = (await response.json()) as { claims?: PortfolioClaim[]; refresh?: boolean; partial?: boolean };
+        if (!response.ok || !Array.isArray(body.claims)) throw new Error("Incomplete claim history");
+        signal.throwIfAborted();
+        if (view !== "rewards" || body.claims.length) show(body.claims);
+        if (!body.partial || !retry) return body;
+      } catch (error) {
+        if (!retry || signal.aborted) throw error;
+      }
+      // Preserve the snapshot and give a transient RPC failure one chance to recover.
+      await new Promise(resolve => setTimeout(resolve, 1500));
       signal.throwIfAborted();
-      if (view !== "rewards" || body.claims.length) show(body.claims);
-      return body;
+      return read(view === "quick" ? "refresh" : view, false);
     }
     async function load() {
       setBusy(true);
       setNotice("");
-      const issues = new Set<string>();
-      const extra = read("rewards").catch(() => issues.add("token rewards"));
+      const extra = read("rewards").catch(() => undefined);
+      let historyIncomplete = false;
+      let detailsIncomplete = false;
       try {
         const first = await read("quick");
         // Start the live delta and metadata independently. Neither gates the first paint.
@@ -101,18 +111,25 @@ function Connected({ wallet }: { wallet: string }) {
           const rows = snapshots.get(wallet) ?? [];
           await loadClaimDetails(wallet, rows, signal, show, recentActivity(wallet));
         };
-        await fill().catch(() => issues.add("transaction details"));
+        await fill().catch(() => { detailsIncomplete = true; });
         const result = await latest;
-        if (!result || result.partial) issues.add("claim history");
-        if (!issues.has("transaction details") && first.refresh)
-          await fill().catch(() => issues.add("transaction details"));
+        historyIncomplete = !result || !!result.partial;
+        if (!detailsIncomplete && first.refresh)
+          await fill().catch(() => { detailsIncomplete = true; });
       } catch {
-        issues.add("claim history");
+        historyIncomplete = true;
       }
-      await extra;
+      const rewards = await extra;
       if (signal.aborted) return;
-      if (snapshots.get(wallet)?.some((row) => !row.activity)) issues.add("transaction details");
-      if (issues.size) setNotice("Couldn’t verify all " + [...issues].join(" and ") + ". Totals may be incomplete.");
+      const available = snapshots.get(wallet);
+      if (historyIncomplete || !rewards || rewards.partial) {
+        const missing = historyIncomplete ? "wallet activity" : "token rewards";
+        setNotice(available?.length
+          ? "Showing saved transactions. Recent " + missing + " may be missing."
+          : "Couldn’t load all " + missing + ". Try again in a moment.");
+      } else if (detailsIncomplete || available?.some(row => !row.activity)) {
+        setNotice("Some transaction details are still unavailable.");
+      }
       setBusy(false);
     }
     void load();
