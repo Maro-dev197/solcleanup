@@ -7,6 +7,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
+import Link from 'next/link';
 import './GooeyNav.css';
 
 const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
@@ -766,6 +767,7 @@ const GooeyNav = ({
         'aria-current': index === current ? 'page' : undefined,
         onClick: event => {
           if (!item.href || item.href === '#') event.preventDefault();
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
           select(index);
         }
       };
@@ -777,9 +779,9 @@ const GooeyNav = ({
           data-active={index === current ? '' : undefined}
         >
           {item.href ? (
-            <a href={item.href} {...shared}>
+            <Link href={item.href} prefetch={true} {...shared}>
               {content}
-            </a>
+            </Link>
           ) : (
             <button type="button" {...shared}>
               {content}
