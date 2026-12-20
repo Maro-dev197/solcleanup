@@ -7,10 +7,11 @@
  * transactions land. A three-step tracker says where things stand.
  */
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Check, ExternalLink, Loader2, Wallet, X } from "lucide-react";
 import type { ExecutionProgress, Plan } from "@/lib/close";
 import { formatSol, plural, shortAddress } from "@/lib/format";
-import { solscanTx } from "@/lib/config";
+import { FEE_PERCENT_LABEL, solscanTx } from "@/lib/config";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 
 const ease = [0.16, 1, 0.3, 1] as const;
@@ -23,7 +24,7 @@ function stepIndex(phase: ExecutionProgress["phase"]): number {
 /** Wallet mark with a phase-specific animation around it. */
 function WalletMark({ phase, reduce }: { phase: ExecutionProgress["phase"]; reduce: boolean }) {
   return (
-    <div className="relative mx-auto flex size-28 items-center justify-center">
+    <div className="relative mx-auto flex size-28 items-center justify-center [@media(max-height:740px)]:h-20 [@media(max-height:740px)]:scale-75 [@media(max-height:540px)]:hidden">
       {!reduce && phase === "preparing" && (
         <motion.span
           aria-hidden
@@ -71,22 +72,52 @@ function WalletMark({ phase, reduce }: { phase: ExecutionProgress["phase"]; redu
 }
 
 export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgress; plan: Plan }) {
-  const reduce = !!useReducedMotion();
-  const step = stepIndex(p.phase);
   const t = plan.totals;
   const sent = p.outcomes.length > 0;
+  return (
+    <WalletProgressCard progress={p}
+      rentFeeLamports={plan.ready.some((batch) => batch.accounts.some((a) => a.burn)) ? t.feeLamports : 0}
+      label={sent ? "Claimed so far" : "You'll receive"}
+      lamports={sent ? p.recoveredLamports : t.netLamports}
+      caption={sent ? `${p.closedAccounts} of ${t.accounts} accounts closed` : `from ${plural(t.accounts, "account")}`} />
+  );
+}
+
+type WalletProgress = Pick<ExecutionProgress, "phase" | "batchIndex" | "batchCount" | "grouped"> & {
+  outcomes: { ok: boolean; signature: string | null }[];
+  pendingSignature?: string;
+};
+
+const formatReturn = (value: number) => formatSol(value, value !== 0 && Math.abs(value) < 100_000 ? 9 : 4);
+
+export function WalletProgressCard({ progress: p, label, lamports, caption, demoControls, rentFeeLamports = 0 }: {
+  progress: WalletProgress; label: string; lamports: number; caption: string; demoControls?: ReactNode; rentFeeLamports?: number;
+}) {
+  const reduce = !!useReducedMotion();
+  const step = stepIndex(p.phase);
   const multi = p.batchCount > 1;
+  const groupRequest = multi && p.grouped && p.phase === "signing";
   const current = Math.min(Math.max(p.batchIndex, 1), Math.max(p.batchCount, 1));
-  const title =
-    p.phase === "preparing"
+  // Follow the active approval inside the list without moving the dialog or its buttons.
+  const transactions = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    const list = transactions.current;
+    const row = list?.children[current - 1] as HTMLElement | undefined;
+    if (!list || !row) return;
+    list.scrollTo({ top: row.offsetTop - (list.clientHeight - row.offsetHeight) / 2, behavior: reduce ? "instant" : "smooth" });
+  }, [current, p.phase, reduce]);
+  const title = groupRequest
+    ? (demoControls ? "Approve the demo claim" : "Review all in your wallet")
+    : p.phase === "preparing"
       ? "Getting things ready"
       : p.phase === "signing"
         ? multi
           ? `Approve ${current} of ${p.batchCount} in your wallet`
           : "Approve in your wallet"
         : "Claiming your SOL";
-  const sub =
-    p.phase === "preparing"
+  const sub = groupRequest
+    ? `Review all ${p.batchCount} transactions in one request. Each confirms separately.`
+    : p.phase === "preparing"
       ? "Re-checking your accounts and building the transaction"
       : p.phase === "signing"
         ? multi
@@ -97,10 +128,10 @@ export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgre
           : "Landing on Solana";
 
   return (
-    <div className="relative overflow-hidden rounded-t-3xl border border-line bg-raised px-6 pb-6 pt-10 text-center shadow-[0_40px_80px_-24px_rgb(var(--shadow-ink)/0.5)] sm:rounded-3xl sm:px-8">
+    <div className="relative flex max-h-[92dvh] flex-col overflow-hidden rounded-t-3xl border border-line bg-raised px-6 pb-6 pt-10 [@media(max-height:740px)]:py-4 text-center shadow-[0_40px_80px_-24px_rgb(var(--shadow-ink)/0.5)] sm:rounded-3xl sm:px-8">
       <div aria-hidden className="pointer-events-none absolute -top-32 left-1/2 size-96 -translate-x-1/2 rounded-full bg-[radial-gradient(circle,rgb(100_149_237/0.22),transparent_62%)]" />
 
-      <div className="relative" aria-live="polite">
+      <div className="relative flex min-h-0 flex-col overflow-y-auto [@media(max-height:740px)]:[&>*.mt-6]:mt-3" aria-live="polite">
         <WalletMark phase={p.phase} reduce={reduce} />
 
         <AnimatePresence mode="wait" initial={false}>
@@ -109,27 +140,30 @@ export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgre
             initial={reduce ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.3, ease }}
+            transition={{ duration: reduce ? 0 : 0.3, ease }}
           >
-            <p className="heading mt-6 text-20 font-medium text-hi">{title}</p>
-            <p className="mx-auto mt-2 max-w-[320px] text-14 text-mid">{sub}</p>
+            <p className="heading mt-6 [@media(max-height:740px)]:mt-2 text-20 font-medium text-hi">{demoControls && p.phase === "signing" ? "Approve the demo claim" : title}</p>
+            <p className="mx-auto mt-2 max-w-[320px] text-14 text-mid">{demoControls ? "Simulation only. No wallet signature or transfer." : sub}</p>
           </motion.div>
         </AnimatePresence>
 
         {/* Amount */}
-        <div className="mx-auto mt-6 w-fit rounded-2xl border border-[rgb(100_149_237/0.3)] bg-[rgb(100_149_237/0.07)] px-5 py-3">
-          <p className="text-12 text-meta">{sent ? "Claimed so far" : "You'll receive"}</p>
-          <p className="mt-1 font-mono text-32 leading-none text-accent-ink">
-            +<AnimatedNumber value={sent ? p.recoveredLamports : t.netLamports} format={(n) => formatSol(n)} />
+        <div className="mx-auto mt-6 w-fit shrink-0 max-w-full rounded-2xl border border-[rgb(100_149_237/0.3)] bg-[rgb(100_149_237/0.07)] px-5 py-3">
+          <p className="text-12 text-meta">{label}</p>
+          <p className="mt-1 break-words font-mono text-32 leading-none text-accent-ink">
+            {lamports > 0 && "+"}<AnimatedNumber value={lamports} format={formatReturn} />
             <span className="ml-1.5 text-14 text-accent-dim">SOL</span>
           </p>
           <p className="mt-1 text-12 text-meta tnum">
-            {sent ? `${p.closedAccounts} of ${t.accounts} accounts closed` : `from ${plural(t.accounts, "account")}`}
+            {caption}
+            {p.phase === "signing" && rentFeeLamports > 0 && (
+              <span className="block">SolCleanup · {formatSol(rentFeeLamports, 9)} SOL ({FEE_PERCENT_LABEL} of rent)</span>
+            )}
           </p>
         </div>
 
         {/* Step tracker */}
-        <ol className="mx-auto mt-6 flex max-w-[320px] items-center" aria-label="Progress">
+        <ol className="mx-auto mt-6 flex w-full max-w-[320px] items-center" aria-label="Progress">
           {STEPS.map((label, i) => {
             const done = i < step;
             const active = i === step;
@@ -152,7 +186,7 @@ export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgre
                       className="absolute inset-0 origin-left rounded-full bg-accent"
                       initial={false}
                       animate={{ scaleX: done ? 1 : 0 }}
-                      transition={{ duration: 0.5, ease }}
+                      transition={{ duration: reduce ? 0 : 0.5, ease }}
                     />
                   </span>
                 )}
@@ -162,19 +196,21 @@ export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgre
         </ol>
 
         {/* Live transactions */}
-        {p.batchCount > 0 && (p.phase === "sending" || (multi && p.phase === "signing")) && (
-          <ul className="mx-auto mt-6 max-w-[360px] divide-y divide-line overflow-hidden rounded-2xl border border-line bg-base text-left text-14">
+        {p.batchCount > 0 && (multi || p.phase !== "preparing") && (
+          <ul ref={transactions} aria-label="Approval progress" className="relative mx-auto mt-6 max-h-36 min-h-12 w-full max-w-[360px] divide-y divide-line overflow-y-auto overscroll-contain rounded-2xl border border-line bg-base text-left text-14">
             {Array.from({ length: p.batchCount }, (_, i) => {
               // Transactions run in order, so outcome i belongs to transaction i.
               const o = p.outcomes[i];
-              const isCurrent = !o && i + 1 === current;
+              const isCurrent = !o && !groupRequest && i + 1 === current;
               const waiting = isCurrent && p.phase === "signing";
+              const signature = o?.signature ?? (isCurrent ? p.pendingSignature : undefined);
               return (
                 <motion.li
                   key={i}
+                  aria-current={isCurrent ? "step" : undefined}
                   initial={reduce ? false : { opacity: 0, x: -8 }}
                   animate={{ opacity: 1, x: 0 }}
-                  transition={{ duration: 0.35, ease, delay: i * 0.05 }}
+                  transition={{ duration: 0.35, ease, delay: Math.min(i, 3) * 0.05 }}
                   className="flex items-center gap-3 px-4 py-2.5"
                 >
                   <span className={`flex size-6 items-center justify-center rounded-full ${o ? (o.ok ? "bg-[rgb(100_149_237/0.15)] text-accent-ink" : "bg-overlay text-danger") : "text-meta"}`}>
@@ -189,10 +225,11 @@ export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgre
                     )}
                   </span>
                   <span className={isCurrent || o ? "text-mid" : "text-meta"}>Transaction {i + 1}</span>
+                  {groupRequest && <span className="ml-auto text-12 text-accent-ink">Included</span>}
                   {waiting && <span className="ml-auto text-12 text-accent-ink">Waiting for you</span>}
-                  {o?.signature && (
-                    <a href={solscanTx(o.signature)} target="_blank" rel="noopener noreferrer" className="ml-auto inline-flex items-center gap-1 font-mono text-12 text-meta hover:text-hi">
-                      {shortAddress(o.signature, 4)}
+                  {signature && (
+                    <a href={solscanTx(signature)} target="_blank" rel="noopener noreferrer" className="ml-auto inline-flex items-center gap-1 font-mono text-12 text-meta hover:text-hi">
+                      {shortAddress(signature, 4)}
                       <ExternalLink size={12} strokeWidth={1.5} aria-hidden />
                     </a>
                   )}
@@ -202,10 +239,10 @@ export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgre
           </ul>
         )}
 
-        {p.phase === "signing" && (
-          <p className="mx-auto mt-6 max-w-[320px] text-12 text-meta">Approve within about a minute, or your wallet will expire the request and you&apos;ll need to slide again.</p>
-        )}
       </div>
+      {p.phase === "signing" && (demoControls ?? (
+        <p className="mx-auto mt-6 max-w-[320px] text-12 text-meta">Approve within about a minute, or your wallet will expire the request and you&apos;ll need to slide again.</p>
+      ))}
     </div>
   );
 }
