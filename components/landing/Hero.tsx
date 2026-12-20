@@ -37,11 +37,15 @@ export function Hero() {
     if (q) router.replace(`/check?check=${encodeURIComponent(q)}`);
     // Start the ambient canvas once the browser is idle.
     const w = window as Window & { requestIdleCallback?: (cb: () => void) => number };
-    if (w.requestIdleCallback) w.requestIdleCallback(() => setShowField(true));
-    else setTimeout(() => setShowField(true), 300);
+    if (w.requestIdleCallback) {
+      const id = w.requestIdleCallback(() => setShowField(true));
+      return () => window.cancelIdleCallback(id);
+    }
+    const id = window.setTimeout(() => setShowField(true), 300);
+    return () => window.clearTimeout(id);
   }, [router]);
 
-  const textDone = 100 + HEADLINE.length * 40;
+  const textDone = HEADLINE.length * 12;
 
   return (
     <section className="relative flex min-h-[100svh] flex-col overflow-hidden" aria-labelledby="hero-title">
@@ -84,18 +88,18 @@ export function Hero() {
         {/* CSS keyframes (not JS) so the headline paints before hydration — keeps LCP fast. */}
         <h1 id="hero-title" className="display max-w-[920px] text-48 font-medium text-hi md:text-72">
           {HEADLINE.map((w, i) => (
-            <span key={i} className="rise inline-block whitespace-pre" style={{ animationDelay: `${100 + i * 40}ms` }}>
+            <span key={i} className="rise inline-block whitespace-pre" style={{ animationDelay: `${i * 12}ms` }}>
               {w}
               {i < HEADLINE.length - 1 ? " " : ""}
             </span>
           ))}
         </h1>
 
-        <p className="rise mt-6 max-w-[560px] text-20 text-mid" style={{ animationDelay: `${textDone + 80}ms` }}>
+        <p className="rise mt-6 max-w-[560px] text-20 text-mid" style={{ animationDelay: `${textDone}ms` }}>
           Every token account you&apos;ve emptied still holds rent. Find yours and close them in one approval.
         </p>
 
-        <div id="hero-anchor" className="rise mt-10 flex flex-col items-center gap-4" style={{ animationDelay: `${textDone + 160}ms` }}>
+        <div id="hero-anchor" className="rise mt-10 flex flex-col items-center gap-4" style={{ animationDelay: `${textDone + 32}ms` }}>
           <ConnectButton variant="primary" size="lg" />
           <Link href="/check" className="group inline-flex h-10 items-center gap-2 rounded-md text-14 text-mid transition-colors hover:text-hi">
             Not ready to connect? Check any wallet first
