@@ -4,7 +4,7 @@
  * Accessible dialog: role="dialog", aria-modal, labelled title, Escape to
  * close, focus moved in on open and restored on close, Tab trapped inside.
  */
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
@@ -14,6 +14,8 @@ interface ModalProps {
   title: ReactNode;
   description?: ReactNode;
   children: ReactNode;
+  /** Keep confirmation buttons outside the scrollable content. */
+  actions?: ReactNode;
   /** When false, Escape/backdrop do nothing (e.g. while a transaction is in flight). */
   dismissible?: boolean;
   wide?: boolean;
@@ -21,7 +23,8 @@ interface ModalProps {
   bare?: boolean;
 }
 
-export function Modal({ open, onClose, title, description, children, dismissible = true, wide = false, bare = false }: ModalProps) {
+export function Modal({ open, onClose, title, description, children, actions, dismissible = true, wide = false, bare = false }: ModalProps) {
+  const reduce = useReducedMotion();
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const descId = useId();
@@ -32,9 +35,9 @@ export function Modal({ open, onClose, title, description, children, dismissible
     const node = panel.current;
     const focusables = () =>
       Array.from(
-        node?.querySelectorAll<HTMLElement>('a[href],button:not([disabled]),input,select,textarea,[tabindex]:not([tabindex="-1"])') ?? [],
+        node?.querySelectorAll<HTMLElement>('a[href],button:not([disabled]),summary,input,select,textarea,[tabindex]:not([tabindex="-1"])') ?? [],
       );
-    (focusables()[0] ?? node)?.focus();
+    (bare ? node : focusables()[0] ?? node)?.focus({ preventScroll: true });
     document.documentElement.style.overflow = "hidden";
 
     const onKey = (e: KeyboardEvent) => {
@@ -44,7 +47,7 @@ export function Modal({ open, onClose, title, description, children, dismissible
       if (items.length === 0) return;
       const first = items[0]!;
       const last = items[items.length - 1]!;
-      if (e.shiftKey && document.activeElement === first) {
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === node)) {
         e.preventDefault();
         last.focus();
       } else if (!e.shiftKey && document.activeElement === last) {
@@ -58,7 +61,7 @@ export function Modal({ open, onClose, title, description, children, dismissible
       document.documentElement.style.overflow = "";
       previous?.focus?.();
     };
-  }, [open, dismissible, onClose]);
+  }, [open, bare, dismissible, onClose]);
 
   return (
     <AnimatePresence>
@@ -77,19 +80,20 @@ export function Modal({ open, onClose, title, description, children, dismissible
           />
           <motion.div
             ref={panel}
+            data-lenis-prevent
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
             aria-describedby={description ? descId : undefined}
             tabIndex={-1}
-            initial={{ opacity: 0, y: 16 }}
+            initial={{ opacity: 0, y: reduce ? 0 : 16 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
+            exit={{ opacity: 0, y: reduce ? 0 : 8 }}
             transition={{ type: "spring", stiffness: 260, damping: 30 }}
             className={
               bare
-                ? `relative max-h-[92dvh] w-full overflow-y-auto rounded-t-3xl sm:rounded-3xl ${wide ? "sm:max-w-[560px]" : "sm:max-w-[440px]"}`
-                : `relative max-h-[92dvh] w-full overflow-y-auto rounded-t-2xl border border-line bg-raised p-6 shadow-[0_24px_64px_rgb(var(--shadow-ink)/0.16)] sm:rounded-2xl sm:p-8 ${wide ? "sm:max-w-[640px]" : "sm:max-w-[480px]"}`
+                ? `relative max-h-[92dvh] w-full overflow-y-auto rounded-t-3xl outline-none! sm:rounded-3xl ${wide ? "sm:max-w-[560px]" : "sm:max-w-[440px]"}`
+                : `relative max-h-[92dvh] w-full ${actions ? "flex flex-col" : ""} overflow-y-auto rounded-t-2xl border border-line bg-raised p-6 shadow-[0_24px_64px_rgb(var(--shadow-ink)/0.16)] sm:rounded-2xl sm:p-8 ${wide ? "sm:max-w-[640px]" : "sm:max-w-[480px]"}`
             }
           >
             {bare ? (
@@ -123,7 +127,10 @@ export function Modal({ open, onClose, title, description, children, dismissible
                 </button>
               )}
             </div>
-            {children}
+            {actions ? <>
+              <div className="min-h-0 overflow-y-auto overscroll-contain">{children}</div>
+              <div className="mt-5 flex shrink-0 flex-wrap justify-end gap-2">{actions}</div>
+            </> : children}
             </>
             )}
           </motion.div>
