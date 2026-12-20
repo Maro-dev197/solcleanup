@@ -9,8 +9,9 @@
 import { motion } from "framer-motion";
 import { useEffect, useState, type ReactNode } from "react";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
+import { LogoMark } from "@/components/ui/Logo";
 
-export type SectionId = "read" | "close" | "checks" | "anatomy" | "fees" | "privacy";
+export type SectionId = "read" | "close" | "rewards" | "stranded" | "sweep" | "checks" | "anatomy" | "fees" | "privacy";
 
 export type SheetRow = {
   id: string;
@@ -72,9 +73,7 @@ export function ApprovalSheet({ title, balanceLamports, arrivals = 0, countUp = 
       <span className="absolute -top-3 right-6 rounded-full bg-hi px-3 py-1 text-12 font-medium text-[var(--bg-base)]">Example</span>
 
       <figcaption className="flex items-center gap-3">
-        <span aria-hidden className="flex size-9 items-center justify-center rounded-xl bg-overlay font-mono text-12 font-semibold text-hi">
-          sc
-        </span>
+        <LogoMark size={36} className="shrink-0" />
         <span className="min-w-0">
           <span className="block font-mono text-12 text-meta">solcleanup.xyz</span>
           <span className="block text-16 font-medium text-hi">{title}</span>
