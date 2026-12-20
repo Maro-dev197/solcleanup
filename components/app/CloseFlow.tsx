@@ -94,7 +94,7 @@ export function CloseFlow({ state, owner, solPriceUsd, onConfirm, onCancel, onDe
       >
         {state.status === "error" && (
           <>
-            <p className="text-14 text-mid">{state.message}.</p>
+            <p className="text-14 text-mid">{state.message}{/[.!?]$/.test(state.message) ? "" : "."}</p>
             <div className="mt-6 flex justify-end">
               <Button onClick={onCancel}>Back to accounts</Button>
             </div>
