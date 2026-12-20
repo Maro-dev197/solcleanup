@@ -53,7 +53,7 @@ export function ReclaimCurve({ points }: { points: ClaimPoint[] }) {
     line += ` H ${x(s.time).toFixed(1)} V ${y(s.total).toFixed(1)}`;
   line += ` H ${width}`;
   const area = `${line} V ${H} H 0 Z`;
-  const end = { x: width, y: y(total) };
+  const end = { x: width, y: y(steps[steps.length - 1]!.total) };
   const hs = hover === null ? null : steps[hover];
 
   const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -190,7 +190,7 @@ export function ReclaimCurve({ points }: { points: ClaimPoint[] }) {
               {formatSol(hs.total)} SOL
             </p>
             <p className="text-mid">
-              reclaimed by then · claim {hover! + 1} of {steps.length}
+              reclaimed by then · transaction {hover! + 1} of {steps.length}
             </p>
           </div>
         )}
