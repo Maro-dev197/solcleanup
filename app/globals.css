@@ -247,7 +247,7 @@ html.lenis body {
   }
 }
 .rise {
-  animation: rise 800ms var(--ease-out) both;
+  animation: rise 320ms var(--ease-out) both;
 }
 
 /* Ledger "print": rows wipe in left-to-right like a receipt being printed,
