@@ -784,6 +784,49 @@ test("independent approvals share one review and a failed job blocks the whole p
   }]), /balance changed/);
 });
 
+test("eight independent previews use one blockhash and two workers without reordering approvals", async () => {
+  const { prepareReview } = await import("../lib/discover/prepareReview");
+  const { SystemProgram } = await import("@solana/web3.js");
+  let hashes = 0, running = 0, peak = 0, calls = 0;
+  const connection = rpc({
+    getLatestBlockhash: async () => { hashes++; return { blockhash: USDC }; },
+    getMultipleAccountsInfo: async () => [{ lamports: 100000 }],
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async () => {
+      const i = calls++;
+      peak = Math.max(peak, ++running);
+      if (i === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      running--;
+      return { value: { err: null, accounts: [{ lamports: 110000 + i }] } };
+    },
+  });
+  const jobs = Array.from({ length: 8 }, (_, i) => ({
+    label: String(i),
+    build: async () => {
+      if (i === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      return {
+        title: String(i), details: [], recheck: async () => {},
+        instructions: [SystemProgram.transfer({ fromPubkey: wallet, toPubkey: new PublicKey(USDC), lamports: 1 })],
+      };
+    },
+  }));
+  const progress: number[] = [];
+  const steps = await prepareReview(connection, wallet, jobs, () => true, (n) => progress.push(n));
+  assert.equal(hashes, 1);
+  assert.equal(peak, 2);
+  assert.equal(calls, 8);
+  assert.deepEqual(progress, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(steps.map((s) => s.preview.action.title), jobs.map((j) => j.label));
+  assert.deepEqual(steps.map((s) => s.preview.change), jobs.map((_, i) => 10000 + i));
+
+  calls = 0;
+  progress.length = 0;
+  await assert.rejects(prepareReview(connection, wallet, jobs, () => !progress.length, (n) => progress.push(n)));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.deepEqual(progress, [1]);
+});
+
 test("Pump cashback releases only its own reserve, once, with the matching claim", async () => {
   const { fetchPumpRewards, recheckPumpRewards } = await import("../lib/pump");
   const { defaultSelection, protectDestinations, rewardRows } = await import("../lib/discover/selection");
@@ -841,7 +884,7 @@ test("Pump cashback releases only its own reserve, once, with the matching claim
   assert.equal((await recheckPumpRewards(connection, owner, accounts)).size, 1);
 });
 
-test("nine closes with two burns and native cashback fit the wallet guard budget", async () => {
+test("nine closes with burns and cashback split without dropping budget or separating cashback from close", async () => {
   const { buildInstructions, makeBatches, txByteBudget } = await import("../lib/close");
   const { TransactionMessage, VersionedTransaction } = await import("@solana/web3.js");
   const owner = Keypair.generate().publicKey;
@@ -856,15 +899,22 @@ test("nine closes with two burns and native cashback fit the wallet guard budget
       lamports: 682375, closable: true} as import("../lib/scan").ScannedAccount);
   }
   const batches = makeBatches(accounts, owner);
-  assert.equal(batches.length, 1);
-  assert.equal(batches[0]!.defaultBudget, true);
-  const instructions = buildInstructions(owner, batches[0]!, 200000, 500);
-  const message = new TransactionMessage({payerKey: owner, recentBlockhash: USDC, instructions}).compileToV0Message();
-  assert.ok(new VersionedTransaction(message).serialize().length <= txByteBudget(accounts));
+  assert.equal(batches.length, 2);
+  assert.deepEqual(batches.flatMap(b => b.accounts), accounts);
+  for (const batch of batches) {
+    const instructions = buildInstructions(owner, batch, 200000, 500);
+    assert.deepEqual(instructions.slice(0, 2).map(ix => ix.data[0]), [2, 3]);
+    if (batch.accounts.some(a => a.pump?.cashbackLamports)) {
+      assert.deepEqual(instructions.filter(ix => ix.programId.toBase58() === PUMP_PROGRAM_ID).map(ix => ix.data[0]), [0x25, 249]);
+    }
+    const message = new TransactionMessage({payerKey: owner, recentBlockhash: USDC, instructions}).compileToV0Message();
+    assert.ok(new VersionedTransaction(message).serialize().length <= txByteBudget(batch.accounts));
+  }
   assert.equal(makeBatches(accounts, owner, undefined, 49).length, 2);
 });
 
 test("wallet progress follows recheck, approval, submission and confirmation in order", async () => {
+  const payer = Keypair.generate();
   const { approve } = await import("../lib/discover/transaction");
   const { ComputeBudgetProgram, VersionedTransaction } = await import("@solana/web3.js");
   const events: string[] = [];
@@ -880,9 +930,9 @@ test("wallet progress follows recheck, approval, submission and confirmation in 
     title: "Test", details: [], instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: 10000 })],
     recheck: async () => { events.push("recheck"); },
   };
-  const signer = { publicKey: wallet, signTransaction: async <T extends InstanceType<typeof VersionedTransaction>>(tx: T) => {
+  const signer = { publicKey: payer.publicKey, signTransaction: async <T extends InstanceType<typeof VersionedTransaction>>(tx: T) => {
     events.push("wallet");
-    tx.signatures[0]![0] = 1;
+    tx.sign([payer]);
     return tx;
   } };
   const signature = await approve(connection, signer, { action, change: 1000, fee: 5000 }, () => true,
