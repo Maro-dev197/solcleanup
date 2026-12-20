@@ -1,0 +1,85 @@
+.mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 58px;
+  color: #ef8a42;
+}
+
+.orbits {
+  position: absolute;
+  width: min(240px, 100%);
+  pointer-events: none;
+  mask-image: radial-gradient(ellipse, transparent 14%, black 58%);
+}
+
+.trail {
+  opacity: 0;
+  stroke-dasharray: 8 92;
+  stroke-width: 1.8;
+}
+
+.tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 100%;
+  aspect-ratio: 1;
+  border-radius: 17px;
+  color: white;
+  background: linear-gradient(150deg, #ffb76b, #e66b22);
+  box-shadow: inset 0 1px 1px #ffffff66, 0 10px 24px -6px #e3702baa;
+}
+
+.tile::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border: 1px solid #ef8a4255;
+  border-radius: 21px;
+}
+
+@media (max-height: 720px) {
+  .mark { height: 46px; }
+  .orbits { width: 190px; }
+}
+
+@media (max-height: 510px) {
+  .mark { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mark { animation: ignite 690ms var(--ease-out) both; }
+  .trail { animation: orbit 1.6s cubic-bezier(.36,0,.18,1) both; }
+  .tile svg { animation: flicker 1.6s 240ms ease-in-out 2; transform-origin: 50% 85%; }
+  .tile::before { animation: pulse 1.4s 170ms ease-out 2; }
+  .row { animation: reveal 400ms var(--ease-out) both; }
+}
+
+@keyframes ignite {
+  0% { opacity: 0; transform: scale(.6) translateY(10px); }
+  60% { opacity: 1; transform: scale(1.08) translateY(-1px); }
+  100% { transform: none; }
+}
+
+@keyframes orbit {
+  0% { opacity: 0; stroke-dashoffset: 0; }
+  16%, 75% { opacity: 1; }
+  100% { opacity: 0; stroke-dashoffset: -100; }
+}
+
+@keyframes flicker {
+  28% { transform: rotate(-7deg) scale(.95, 1.1); }
+  54% { transform: rotate(5deg) scale(1.05, .92); }
+  78% { transform: rotate(-3deg) scale(.98, 1.06); }
+}
+
+@keyframes pulse {
+  from { transform: scale(.95); opacity: 1; }
+  to { transform: scale(1.32); opacity: 0; }
+}
+
+@keyframes reveal {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
