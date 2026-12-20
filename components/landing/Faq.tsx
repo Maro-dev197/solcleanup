@@ -40,14 +40,14 @@ function Item({ q, a }: { q: string; a: string }) {
         className="flex min-h-16 cursor-pointer list-none items-center justify-between gap-6 py-4 text-16 text-hi [&::-webkit-details-marker]:hidden"
       >
         {q}
-        <motion.span animate={{ rotate: open ? 45 : 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className="shrink-0 text-meta" aria-hidden>
+        <motion.span animate={{ rotate: open ? 45 : 0 }} transition={{ duration: reduce ? 0 : 0.25, ease: [0.16, 1, 0.3, 1] }} className={open ? "shrink-0 text-accent-ink" : "shrink-0 text-meta"} aria-hidden>
           <Plus size={16} strokeWidth={1.5} />
         </motion.span>
       </summary>
       <motion.div
         initial={false}
-        animate={{ height: open ? "auto" : 0, opacity: open ? 1 : 0 }}
-        transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+        animate={{ height: open ? "auto" : 0, opacity: open ? 1 : 0, y: reduce || open ? 0 : -6 }}
+        transition={{ duration: reduce ? 0 : 0.35, ease: [0.16, 1, 0.3, 1] }}
         onAnimationComplete={() => {
           if (!open && ref.current) ref.current.open = false;
         }}
@@ -68,7 +68,7 @@ export function Faq() {
             Questions
           </h1>
           <p className="mt-6 max-w-[360px] text-16 text-mid">
-            Still unsure? Everything SolCleanup does is documented, and the fee wallet is public.
+            Find out what you can claim, which tokens get swapped and what your wallet will ask you to approve.
           </p>
           <ul className="mt-6 space-y-1 text-14">
             <li>
