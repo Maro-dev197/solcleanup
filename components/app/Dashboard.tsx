@@ -2,18 +2,37 @@
 
 /**
  * The post-connect dashboard: scan, summary, filterable table, sticky action
- * bar, and the close flow. Selection defaults to empty accounts only.
+ * bar, and the close flow. Defaults to verified rewards and empty accounts.
  */
-import { useConnection } from "@solana/wallet-adapter-react";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import type { PublicKey } from "@solana/web3.js";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, ChevronLeft, ChevronRight, Layers, ListChecks, RotateCw, Wallet, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { useScan } from "@/hooks/useScan";
+import { useScan, type ScanState } from "@/hooks/useScan";
+import { eligible, estimatedSwapProceeds, splitCleanup, swapRule } from "@/lib/cleanup";
+import { sweep } from "@/lib/discover/sweep";
+import { rewardJobs, selectedJobs, type Job } from "@/lib/discover/review";
+import { refundable, rentResult, type Source } from "@/lib/discover";
+import { type Balance } from "@/lib/discover/balances";
+import { balanceAmounts, netRewards, rewardTotals } from "@/lib/discover/totals";
+import { defaultSelection, protectDestinations, rewardRows, rewardUsd, rowKey, type TableRow, type RewardRow } from "@/lib/discover/selection";
+import { fetchPrices } from "@/lib/market";
+import { PUMP_AMM_PROGRAM_ID } from "@/lib/pump";
+import { ReviewError, sol } from "@/lib/discover/transaction";
+import { Rewards, sourceInfo } from "@/components/scan/Rewards";
+import { Review } from "@/components/scan/Review";
+import type { Stranded } from "@/lib/excess";
+import { buildRecovery } from "@/lib/discover/stranded";
+import { setupRewardAccounts } from "@/lib/discover/rewardFees";
+import { RecoveryPanel } from "@/components/scan/Stranded";
+import { Sweep } from "@/components/scan/Sweep";
+import { TokenLogo } from "@/components/ui/TokenLogo";
+import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useClose } from "@/hooks/useClose";
-import { computeTotals, type ScannedAccount } from "@/lib/scan";
+import { computeTotals, parseAddress, type ScannedAccount } from "@/lib/scan";
 import { makeBatches } from "@/lib/close";
-import { LAMPORTS_PER_SIGNATURE, PAGE_SIZE } from "@/lib/config";
+import { FEE_PERCENT_LABEL, FEE_WALLET, GROUP_SWAP_MIN_USD, LAMPORTS_PER_SIGNATURE, PAGE_SIZE, SWAP_LIMIT, SWAP_MIN_USD, WSOL_MINT } from "@/lib/config";
 import { formatSol, formatUsd, plural, shortAddress } from "@/lib/format";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { Button } from "@/components/ui/Button";
@@ -46,12 +65,15 @@ function StatCard({ icon: Icon, label, children, foot, hero = false }: { icon: L
 import { ScanProgress } from "./ScanProgress";
 import { AccountTable, type Sort, type SortKey } from "./AccountTable";
 import { CloseFlow } from "./CloseFlow";
-import { ResultView } from "./ResultView";
+import { ClaimResultView, ResultView } from "./ResultView";
+import type { ClaimReceipt } from "@/lib/discover/receipts";
 
-type Filter = "all" | "empty" | "burn" | "dust" | "protected" | "nfts" | "cnfts";
+type Filter = "ready" | "rewards" | "all" | "empty" | "burn" | "dust" | "protected" | "nfts" | "cnfts";
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: "all", label: "All" },
+  { key: "ready", label: "Ready" },
+  { key: "rewards", label: "Rewards" },
   { key: "empty", label: "Empty" },
   { key: "burn", label: "Burn" },
   { key: "nfts", label: "NFTs" },
@@ -62,45 +84,74 @@ const FILTERS: { key: Filter; label: string }[] = [
 const matches = (a: ScannedAccount, f: Filter) =>
   f === "all"
     ? true
+    : f === "ready" ? a.status === "empty"
     : f === "nfts"
       ? a.kind === "nft"
       : f === "cnfts"
         ? a.kind === "cnft"
         : f === "burn"
-          ? // Every token you can burn and close: dust, plus tokens kept out of the
-            // default (no price, worth $2+, LP, staking) that you can still tick by hand.
-            a.kind === "token" && a.closable && a.burn
+          ? // Keep the existing Burn entry point. Each row identifies its actual action.
+            a.kind === "token" && a.closable && (a.burn || eligible(a))
           : f === "protected"
           ? a.status === "protected" && a.kind === "token"
           : a.status === f;
 
 const statusRank = { empty: 0, dust: 1, protected: 2 } as const;
 
-function sortRows(rows: ScannedAccount[], sort: Sort): ScannedAccount[] {
+function sortRows(rows: TableRow[], sort: Sort, prices: Map<string, number>) {
   const dir = sort.dir === "asc" ? 1 : -1;
-  const by: Record<SortKey, (a: ScannedAccount, b: ScannedAccount) => number> = {
-    token: (a, b) => (a.symbol || a.mint).localeCompare(b.symbol || b.mint),
-    balance: (a, b) => a.uiAmount - b.uiAmount,
-    value: (a, b) => (a.valueUsd ?? -1) - (b.valueUsd ?? -1),
-    rent: (a, b) => a.lamports - b.lamports,
-    status: (a, b) => statusRank[a.status] - statusRank[b.status],
+  const name = (a: TableRow) => a.kind === "reward" ? sourceInfo(a.source).title : a.symbol || a.mint;
+  const rank = (a: TableRow) => a.kind === "reward" ? -1 : statusRank[a.status];
+  const rent = (a: TableRow) => a.kind === "reward" ? 0 : a.lamports;
+  const value = (a: TableRow) => (a.kind === "reward" ? rewardUsd(a.items, prices) : a.valueUsd) ?? -1;
+  const by: Record<SortKey, (a: TableRow, b: TableRow) => number> = {
+    token: (a, b) => name(a).localeCompare(name(b)),
+    balance: (a, b) => a.kind === "reward" || b.kind === "reward" ? rank(a) - rank(b) : a.uiAmount - b.uiAmount,
+    value: (a, b) => value(a) - value(b),
+    rent: (a, b) => rent(a) - rent(b),
+    status: (a, b) => rank(a) - rank(b),
   };
-  return [...rows].sort((a, b) => by[sort.key](a, b) * dir || b.lamports - a.lamports);
+  return rows.sort((a, b) => by[sort.key](a, b) * dir || rent(b) - rent(a));
 }
 
 const fmtSol = (n: number) => formatSol(n);
 
-/**
- * `readOnly` (development preview via /app?watch=) renders the full dashboard
- * for any address with closing disabled.
- */
-export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: PublicKey; readOnly?: boolean }) {
+type ClaimDemo = {
+  scan: Extract<ScanState, { status: "done" }> & { selected: Set<string> };
+  busy: boolean;
+  reset: () => void;
+  estimate: (closes: ScannedAccount[], swaps: ScannedAccount[], chosen: RewardRow[]) => number;
+  onSlide: (closes: ScannedAccount[], swaps: ScannedAccount[], chosen: RewardRow[]) => void;
+  onReward: (source: Exclude<Source, "rent">) => void;
+  onRecovery: (item: Stranded["items"][number]) => void;
+};
+
+/** Both the read-only address preview and the local claim demo disable signing. */
+export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
+  owner: PublicKey; readOnly?: boolean; demo?: ClaimDemo;
+}) {
   const publicKey = ownerKey;
   const { connection } = useConnection();
-  const { state: scanState, scan } = useScan(publicKey);
+  const sample = demo?.scan;
+  const { state, scan } = useScan(sample ? null : publicKey);
+  const scanState = sample ?? state;
   const close = useClose();
+  const wallet = useWallet();
+  const canSign = !demo && !readOnly && !!wallet.publicKey?.equals(publicKey);
+  const [initialSource] = useState(() => sample || typeof window === "undefined" ? "" :
+    parseAddress(new URLSearchParams(window.location.search).get("stranded") ?? "")?.toBase58() ?? "");
+  const [panel, setPanel] = useState<"rewards" | "sweep" | "stranded" | null>(initialSource ? "stranded" : null);
+  useEffect(() => {
+    if (sample && new URLSearchParams(window.location.search).get("panel") === "sweep") setPanel("sweep");
+  }, [sample]);
+  const [receipts, setReceipts] = useState<ClaimReceipt[] | null>(null);
+  const [review, setReview] = useState<{ jobs: Job[]; setup?: boolean } | null>(null);
+  const [setupDone, setSetupDone] = useState(false);
+  const rewards = useMemo(() => scanState.status === "done" ? scanState.rewards : {}, [scanState]);
+  const { amounts, partial } = rewardTotals(rewards);
+  const hasEarnings = amounts.length > 0;
 
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(() => new Set(sample?.selected));
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>({ key: "status", dir: "asc" });
   const [page, setPage] = useState(0);
@@ -108,19 +159,53 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
 
   const result = scanState.status === "done" ? scanState.result : null;
   // Frozen token accounts can't be burned or closed by anyone but the issuer: not listed.
-  const accounts = useMemo(() => (result?.accounts ?? []).filter((a) => !(a.kind === "token" && a.frozen)), [result]);
-
-  // Default selection: empty, unprotected accounts only. Dust burns are opt-in.
+  const scanned = useMemo(() => (result?.accounts ?? []).filter((a) => !(a.kind === "token" && a.frozen)), [result]);
+  const claims = useMemo(() => rewardRows(rewards), [rewards]);
+  const chosen = useMemo(() => claims.filter((r) => selected.has(r.id)), [claims, selected]);
+  const chosenItems = netRewards(chosen.flatMap((r) => r.items));
+  const chosenAmounts = balanceAmounts(chosenItems);
+  const accounts = useMemo(() => protectDestinations(publicKey, scanned, chosen), [publicKey, scanned, chosen]);
+  // The standalone rent button must never claim an unselected reward.
+  const rent = useMemo(() => rentResult(accounts.filter((a) => !a.pump?.cashbackLamports)), [accounts]);
+  const pumpRent: Partial<Record<Source, string>> = {};
+  for (const a of refundable(accounts)) {
+    if (a.kind === "pump") pumpRent[a.programId === PUMP_AMM_PROGRAM_ID ? "swap" : "pump"] = sol(a.lamports);
+  }
+  const [prices, setPrices] = useState(new Map<string, number>());
   useEffect(() => {
     if (!result) return;
-    setSelected(new Set(result.accounts.filter((a) => a.status === "empty").map((a) => a.address)));
-    setFilter(result.totals.closable > 0 ? "empty" : "all");
+    let current = true;
+    const known = new Map<string, number>();
+    if (result.solPriceUsd) known.set(WSOL_MINT, result.solPriceUsd);
+    for (const a of scanned) if (a.priceUsd) known.set(a.mint, a.priceUsd);
+    setPrices(known);
+    const missing = claims.flatMap((r) => r.items.map((i) => i.mint ?? WSOL_MINT)).filter((m) => !known.has(m));
+    if (!sample && missing.length) void fetchPrices(missing).then((extra) => {
+      if (current) setPrices(new Map([...known, ...extra]));
+    });
+    return () => { current = false; };
+  }, [scanned, claims, result, sample]);
+
+  useEffect(() => {
+    if (sample || !result) return;
+    setSelected(defaultSelection(scanned, claims));
+    setFilter(claims.length ? "ready" : result.totals.closable > 0 ? "empty" : "all");
     setPage(0);
-  }, [result]);
+  }, [result, scanned, claims, sample]);
+
+  // A reserved destination must not silently become selected again after a claim is unticked.
+  useEffect(() => {
+    const reserved = accounts.filter((a) => !a.closable && selected.has(a.address));
+    if (reserved.length) setSelected((prev) => {
+      const next = new Set(prev);
+      for (const a of reserved) next.delete(a.address);
+      return next;
+    });
+  }, [accounts, selected]);
 
   // Wallet SOL balance, for the "insufficient SOL for network fees" state.
   useEffect(() => {
-    if (!publicKey || !result) return;
+    if (sample || !publicKey || !result) return;
     let live = true;
     connection
       .getBalance(publicKey, "confirmed")
@@ -129,30 +214,50 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
     return () => {
       live = false;
     };
-  }, [connection, publicKey, result]);
+  }, [connection, publicKey, result, sample]);
 
-  const filtered = useMemo(() => sortRows(accounts.filter((a) => matches(a, filter)), sort), [accounts, filter, sort]);
+  const filtered = useMemo(() => {
+    const rows: TableRow[] = accounts.filter((a) => matches(a, filter));
+    if (filter === "all" || filter === "ready" || filter === "rewards") rows.push(...claims);
+    return sortRows(rows, sort, prices);
+  }, [accounts, claims, filter, sort, prices]);
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  useEffect(() => setPage((current) => Math.min(current, pageCount - 1)), [pageCount]);
   const pageRows = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const counts = useMemo(() => {
-    const c: Record<Filter, number> = { all: accounts.length, empty: 0, burn: 0, dust: 0, protected: 0, nfts: 0, cnfts: 0 };
+    const c: Record<Filter, number> = { all: accounts.length + claims.length, rewards: claims.length, ready: claims.length, empty: 0, burn: 0, dust: 0, protected: 0, nfts: 0, cnfts: 0 };
     for (const a of accounts) {
-      if (a.kind === "token" && a.closable && a.burn) c.burn++;
+      if (a.kind === "token" && a.closable && (a.burn || eligible(a))) c.burn++;
       if (a.kind === "nft") c.nfts++;
       else if (a.kind === "cnft") c.cnfts++;
       else if (a.status === "empty") c.empty++;
       else if (a.status === "dust") c.dust++;
       else c.protected++;
     }
+    c.ready += c.empty;
     return c;
-  }, [accounts]);
+  }, [accounts, claims]);
 
-  const selection = useMemo(() => computeTotals(accounts, selected), [accounts, selected]);
   const selectedAccounts = useMemo(() => accounts.filter((a) => a.closable && selected.has(a.address)), [accounts, selected]);
-  const batchCount = useMemo(() => makeBatches(selectedAccounts).length, [selectedAccounts]);
+  const { swaps, closes, skipped } = useMemo(() => splitCleanup(selectedAccounts), [selectedAccounts]);
+  const waiting = skipped.find(eligible);
+  const selection = useMemo(() => computeTotals([...closes, ...swaps], selected), [closes, swaps, selected]);
+  const available = useMemo(() => accounts.filter(eligible), [accounts]);
+  const batchCount = useMemo(() => makeBatches(closes).length + swaps.length * 2, [closes, swaps]);
+  const swapCount = swaps.length;
+  const overLimit = swapCount > SWAP_LIMIT;
+  const swapEstimate = estimatedSwapProceeds(swaps, result?.solPriceUsd);
   // Rough lower bound before simulation: one signature per batch.
-  const minNetworkFee = batchCount * LAMPORTS_PER_SIGNATURE;
-  const insufficientSol = balance !== null && selection.closable > 0 && balance < LAMPORTS_PER_SIGNATURE * 2;
+  const nativeRewards = chosenItems.reduce((sum, item) => sum + (item.mint ? 0 : Number(item.lamports ?? 0n)), 0);
+  const tokenRewards = balanceAmounts(chosenItems.filter((item) => item.mint));
+  const sharedClaim = closes.some((a) => a.pump?.cashbackLamports);
+  const minNetworkFee = (batchCount + chosen.length - Number(sharedClaim)) * LAMPORTS_PER_SIGNATURE;
+  const estimatedSol = demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
+  const hasSelection = selection.closable + chosen.length > 0;
+  const rewardsOnly = !demo && chosen.length > 0 && selection.closable === 0;
+  const separateAmounts = rewardsOnly ? chosenAmounts : tokenRewards;
+  const chosenValue = rewardUsd(chosenItems, prices);
+  const insufficientSol = balance !== null && hasSelection && balance < LAMPORTS_PER_SIGNATURE * 2;
 
   const toggle = useCallback((address: string) => {
     setSelected((prev) => {
@@ -168,7 +273,10 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
       setSelected((prev) => {
         const next = new Set(prev);
         // Protected rows are never bulk-selected; they must be ticked one by one.
-        for (const r of pageRows) if (r.closable && (r.status !== "protected" || !select)) select ? next.add(r.address) : next.delete(r.address);
+        for (const r of pageRows) {
+          if (r.kind === "reward" || (r.closable && (r.status !== "protected" || !select)))
+            select ? next.add(rowKey(r)) : next.delete(rowKey(r));
+        }
         return next;
       });
     },
@@ -177,8 +285,43 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
 
   const onSort = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "token" ? "asc" : "desc" }));
 
-  const busy = close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error";
+  const busy = !!demo?.busy || !!review || (close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error");
+  function swapJobs(rows: ScannedAccount[]): Job[] {
+    if (!result) return [];
+    const price = result.solPriceUsd;
+    return rows.map((a) => ({
+      label: a.symbol || shortAddress(a.mint),
+      build: async () => {
+        try {
+          return await sweep(connection, publicKey, a, price);
+        } catch (error) {
+          const reason = error instanceof ReviewError ? error.message : "Couldn’t get a verified quote.";
+          throw new ReviewError(`${a.symbol || shortAddress(a.mint)} · ${reason} Retry or deselect this balance.`);
+        }
+      },
+    }));
+  }
+  function reviewSelected() {
+    if (!result || busy || !hasSelection || insufficientSol || overLimit) return;
+    if (demo) return demo.onSlide(closes, swaps, chosen);
+    if (!canSign) return;
+    if (!chosen.length && !swaps.length) return void close.prepare(closes);
+    const jobs = [...selectedJobs(connection, publicKey, result, chosen, closes, true), ...swapJobs(swaps)];
+    setReview({ jobs });
+  }
+  function reviewRewards(source: Source, items: Balance[]) {
+    if (demo) {
+      if (busy) return;
+      if (source === "rent") return demo.onSlide(refundable(accounts.filter((a) => !a.pump?.cashbackLamports)), [], []);
+      return demo.onReward(source);
+    }
+    if (!canSign || !result || busy) return;
+    const jobs = rewardJobs(connection, publicKey, source, items, { ...result, accounts });
+    if (jobs.length) setReview({ jobs });
+  }
   const rescan = () => {
+    setReceipts(null);
+    setPanel(null);
     close.reset();
     void scan();
   };
@@ -186,6 +329,13 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
   const owner = publicKey.toBase58();
 
   // --- Result screen replaces the table after execution -------------------
+  if (receipts) {
+    return (
+      <div className="pt-8">
+        <ClaimResultView owner={owner} receipts={receipts} solPriceUsd={result?.solPriceUsd ?? null} onRescan={rescan} />
+      </div>
+    );
+  }
   if (close.state.status === "done") {
     return (
       <div className="pt-8">
@@ -201,15 +351,34 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
         <div>
           <h1 className="heading text-32 font-medium text-hi">Token accounts</h1>
           <p className="mt-2 font-mono text-14 text-mid">
-            {shortAddress(owner, 6)}
-            {result && <span className="text-meta"> · scanned {new Date(result.scannedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
+            {demo ? "Claim demo · Sample data only · No wallet needed" : shortAddress(owner, 6)}
+            {!demo && result && <span className="text-meta"> · scanned {new Date(result.scannedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
           </p>
         </div>
-        <Button onClick={() => void scan()} disabled={scanState.status === "scanning" || busy}>
+        <Button onClick={demo ? demo.reset : () => void scan()} disabled={scanState.status === "scanning" || busy}>
           <RotateCw size={16} strokeWidth={1.5} className={scanState.status === "scanning" ? "animate-spin motion-reduce:animate-none" : ""} aria-hidden />
-          Rescan
+          {demo ? "Reset demo" : "Rescan"}
         </Button>
       </div>
+
+      {canSign && owner === FEE_WALLET && (
+        <details className="mt-5 rounded-2xl border border-line bg-raised p-5 text-14 text-mid">
+          <summary className="cursor-pointer font-medium text-hi">Set up reward fee accounts</summary>
+          <p className="mt-3">Open missing USDC, RAY and wSOL accounts together, or enter one other mint. This wallet pays the account deposits and network fee.</p>
+          <form className="mt-3 flex flex-wrap gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            if (busy) return;
+            const mint = String(new FormData(event.currentTarget).get("mint") ?? "");
+            setSetupDone(false);
+            setReview({ setup: true, jobs: [{ label: "Open reward fee accounts", build: () => setupRewardAccounts(connection, publicKey, mint) }] });
+          }}>
+            <input name="mint" aria-label="Optional token mint" placeholder="Optional token mint" autoComplete="off"
+              className="min-w-0 flex-1 rounded-xl border border-line bg-base px-3 py-2 font-mono" />
+            <Button type="submit" disabled={busy}>Review setup</Button>
+          </form>
+          {setupDone && <p role="status" className="mt-2">Receiving accounts confirmed.</p>}
+        </details>
+      )}
 
       {/* Scan / error states */}
       <div className="mt-8" aria-live="polite">
@@ -232,36 +401,40 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
         <>
           {/* Summary */}
           <section aria-label="Summary" className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-[1.35fr_1fr_1fr]">
-            {/* What the user walks away with, already net of the fee. On phones the two smaller cards share a row. */}
+            {/* Include native rewards once. Other assets keep their payout units. */}
             <div className="col-span-2 lg:col-span-1">
               <StatCard
                 hero
                 icon={Wallet}
-                label="You'll receive"
-                foot={
+                label={rewardsOnly ? "Net rewards" : swapCount || chosen.length ? "Estimated SOL return" : "You'll receive"}
+                foot={demo && chosen.length && !selection.closable ? "Simulated rewards" : rewardsOnly ? (chosenValue !== null ? `≈ ${formatUsd(chosenValue)} before network fees` : "Before network fees and account deposits") :
                   <>
-                    {result.solPriceUsd ? `≈ ${formatUsd((Math.max(0, selection.netLamports - minNetworkFee) / 1e9) * result.solPriceUsd)}` : ""}
+                    {result.solPriceUsd ? `≈ ${formatUsd((estimatedSol / 1e9) * result.solPriceUsd)}` : ""}
+                    {chosen.length > 0 && <span className="mt-1 block text-14 text-accent-ink [overflow-wrap:anywhere]">{nativeRewards > 0 && "Includes " + sol(nativeRewards) + " in rewards"}{tokenRewards.length > 0 && " + " + tokenRewards.join(" + ")}</span>}
                   </>
                 }
               >
-                <p className="font-mono text-48 leading-none text-accent-ink">
-                  <AnimatedNumber value={Math.max(0, selection.netLamports - minNetworkFee)} format={fmtSol} />
+                {rewardsOnly ? (
+                  <p className="font-mono text-20 leading-snug text-accent-ink [overflow-wrap:anywhere]">{chosenAmounts.join(" + ")}</p>
+                ) : <p className="font-mono text-48 leading-none text-accent-ink">
+                  <AnimatedNumber value={estimatedSol} format={fmtSol} />
                   <span className="ml-2 text-16 text-accent-dim">SOL</span>
-                </p>
+                </p>}
               </StatCard>
             </div>
             <StatCard
               icon={ListChecks}
-              label="Selected to close"
+              label={chosen.length ? "Selected to claim" : "Selected to close"}
               foot={
                 <>
-                  {formatSol(selection.reclaimableLamports)} SOL rent
+                  {chosen.length && !selection.closable ? "Reward claims" : `${chosen.length ? plural(chosen.length, "claim") + " · " + plural(selection.closable, "account") + " · " : ""}${formatSol(selection.reclaimableLamports)} SOL rent`}
+                  {swapCount > 0 ? ` · ${plural(swapCount, "swap")}` : ""}
                   {selection.burns > 0 ? ` · ${plural(selection.burns, "burn")}` : ""}
                 </>
               }
             >
               <p className="font-mono text-32 leading-none text-hi">
-                <AnimatedNumber value={selection.closable} format={(n) => Math.round(n).toLocaleString("en-US")} />
+                <AnimatedNumber value={selection.closable + chosen.length} format={(n) => Math.round(n).toLocaleString("en-US")} />
               </p>
             </StatCard>
             <StatCard
@@ -269,7 +442,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
               label="Accounts found"
               foot={
                 <>
-                  {counts.empty.toLocaleString("en-US")} empty · {counts.burn.toLocaleString("en-US")} to burn{counts.nfts + counts.cnfts > 0 ? ` · ${(counts.nfts + counts.cnfts).toLocaleString("en-US")} NFTs` : ""}
+                  {counts.empty.toLocaleString("en-US")} empty · {(counts.burn - available.length).toLocaleString("en-US")} to burn{available.length ? ` · ${available.length} to swap` : ""}{counts.nfts + counts.cnfts > 0 ? ` · ${(counts.nfts + counts.cnfts).toLocaleString("en-US")} NFTs` : ""}
                 </>
               }
             >
@@ -279,14 +452,78 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
             </StatCard>
           </section>
 
+          <section aria-label="Wallet actions" className="mt-5 overflow-hidden rounded-2xl border border-line bg-raised">
+            <div className="grid divide-y divide-line md:grid-cols-2 md:divide-x md:divide-y-0">
+              <button type="button" aria-expanded={panel === "rewards"} aria-controls="wallet-rewards" disabled={busy}
+                onClick={() => setPanel(panel === "rewards" ? null : "rewards")}
+                className="flex min-w-0 items-center gap-4 px-5 py-4 text-left transition-colors hover:bg-overlay aria-expanded:bg-overlay sm:px-6">
+                <span className="flex shrink-0 -space-x-2" aria-hidden>
+                  {["pump.webp", "raydium.png", "meteora.png", "orca.png"].map((icon) => (
+                    <span className="rounded-full ring-2 ring-raised" key={icon}><TokenLogo src={"/protocols/" + icon} label="" size={26} /></span>
+                  ))}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-16 font-medium text-hi">Rewards</span>
+                  <span className={`block text-14 [overflow-wrap:anywhere] ${hasEarnings ? "font-mono text-accent-ink" : "text-mid"}`}>
+                    {hasEarnings ? amounts.join(" + ") : rent.items.length ? `${rent.items[0]!.amount} refundable rent` : partial ? "Some checks unavailable" : "No unclaimed rewards"}
+                    {!!rewards.stake?.items.length && " · Inactive stake available"}
+                  </span>
+                </span>
+                <ChevronDown size={17} className={panel === "rewards" ? "rotate-180" : ""} aria-hidden />
+              </button>
+              <button type="button" aria-expanded={panel === "sweep"} aria-controls="wallet-sweep" disabled={busy}
+                onClick={() => setPanel(panel === "sweep" ? null : "sweep")}
+                className="flex min-w-0 items-center gap-4 px-5 py-4 text-left transition-colors hover:bg-overlay aria-expanded:bg-overlay sm:px-6">
+                <ArrowRightLeft size={22} strokeWidth={1.6} className="shrink-0 text-accent-ink" aria-hidden />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-16 font-medium text-hi">Sweep &amp; Swap</span>
+                  <span className="block text-14 text-mid">{available.length ? `${plural(available.length, "eligible balance")} · ${formatUsd(available.reduce((total, a) => total + a.valueUsd!, 0))}` : `From $${SWAP_MIN_USD} each or $${GROUP_SWAP_MIN_USD} each in a group`}</span>
+                </span>
+                <ChevronDown size={17} className={panel === "sweep" ? "rotate-180" : ""} aria-hidden />
+              </button>
+            </div>
+            <div id="wallet-rewards" hidden={panel !== "rewards"} className="border-t border-line px-5 sm:px-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 py-4">
+                <p className="text-14 text-mid">{demo ? "Sample payouts are shown in SOL. " : partial ? "Some checks were incomplete. " : ""}Rewards below are before the {FEE_PERCENT_LABEL} fee. Your selection shows the net payout.</p>
+                {chosen.length > 0 && (canSign || demo) && <Button variant="primary" disabled={busy || insufficientSol || overLimit}
+                  onClick={reviewSelected}>Review selection</Button>}
+              </div>
+              <Rewards results={{ ...rewards, rent }} pumpRent={pumpRent} prices={prices} canReview={canSign || !!demo} review={reviewRewards} />
+            </div>
+            <div id="wallet-sweep" hidden={panel !== "sweep"} className="border-t border-line px-5 sm:px-6">
+              <Sweep scan={{ ...result, accounts }} canReview={canSign || !!demo} status=""
+                addToDemo={demo ? (rows) => {
+                  setSelected((prev) => new Set([...prev, ...rows.map((a) => a.address)]));
+                  setFilter("all");
+                  setPage(0);
+                  setPanel(null);
+                } : undefined}
+                review={(rows) => {
+                  if (busy || !rows.length) return;
+                  if (demo) return demo.onSlide([], rows, []);
+                  if (canSign) setReview({ jobs: swapJobs(rows) });
+                }} />
+            </div>
+          </section>
+
+          {result.stranded && (
+            <RecoveryPanel key={result.scannedAt} data={result.stranded} initial={initialSource} demo={demo?.onRecovery}
+              open={panel === "stranded"} toggle={() => setPanel(panel === "stranded" ? null : "stranded")}
+              busy={busy}
+              review={(item) => {
+                if (!canSign || busy || result.owner !== owner) return;
+                setReview({ jobs: [{ label: "Recover stranded SOL", build: () => buildRecovery(connection, publicKey, item) }] });
+              }} />
+          )}
+
           {/* Empty-state messaging */}
-          {accounts.length === 0 && (
+          {!panel && !result.stranded?.items.length && !claims.length && accounts.length === 0 && (
             <div className="mt-8 rounded-2xl border border-line bg-raised p-8 text-center">
               <p className="text-16 text-hi">This wallet has no token accounts</p>
               <p className="mt-2 text-14 text-mid">There's nothing locked in rent here. Every SPL and Token-2022 account was checked.</p>
             </div>
           )}
-          {accounts.length > 0 && counts.empty + counts.burn === 0 && (
+          {!panel && !result.stranded?.items.length && !claims.length && accounts.length > 0 && counts.empty + counts.burn === 0 && (
             <div className="mt-8 rounded-2xl border border-line bg-raised p-6">
               <p className="text-16 text-hi">Nothing to reclaim right now</p>
               <p className="mt-2 max-w-[640px] text-14 text-mid">
@@ -295,12 +532,12 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
             </div>
           )}
 
-          {accounts.length > 0 && (
+          {!panel && counts.all > 0 && (
             <>
               {/* Toolbar */}
-              <div className="mt-12 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="mt-8 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div role="group" aria-label="Filter accounts" className="flex flex-wrap gap-2">
-                  {FILTERS.map((f) => (
+                  {FILTERS.filter((f) => claims.length || (f.key !== "ready" && f.key !== "rewards")).map((f) => (
                     <button
                       key={f.key}
                       type="button"
@@ -317,8 +554,8 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
                   ))}
                 </div>
                 <div className="flex items-center gap-2 text-14">
-                  <Button size="sm" variant="ghost" disabled={busy || counts.empty === 0} onClick={() => setSelected(new Set(accounts.filter((a) => a.status === "empty").map((a) => a.address)))}>
-                    Select all empty
+                  <Button size="sm" variant="ghost" disabled={busy || counts.ready === 0} onClick={() => setSelected(defaultSelection(scanned, claims))}>
+                    {claims.length ? "Select all ready" : "Select all empty"}
                   </Button>
                   <Button size="sm" variant="ghost" disabled={busy || selected.size === 0} onClick={() => setSelected(new Set())}>
                     Clear
@@ -326,10 +563,17 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
                 </div>
               </div>
 
+              {!demo && accounts.some((a, i) => a !== scanned[i]) && (
+                <p className="mt-3 text-14 text-mid">Accounts needed to receive selected rewards will stay open. Their rent is excluded.</p>
+              )}
+              {(filter === "burn" || swapCount > 0 || waiting) && (
+                <p className="mt-3 text-14 text-mid">{swapRule} If no route is available, the tokens stay in your wallet.</p>
+              )}
               <div className="mt-4">
                 {pageRows.length > 0 ? (
                   <AccountTable
                     rows={pageRows}
+                    prices={prices}
                     selected={selected}
                     onToggle={toggle}
                     onTogglePage={togglePage}
@@ -368,7 +612,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
 
       {/* Sticky action bar */}
       <AnimatePresence>
-        {result && counts.empty + counts.burn > 0 && (
+        {!panel && result && counts.ready + counts.burn > 0 && (
           <motion.div
             initial={{ y: 120, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
@@ -378,32 +622,53 @@ export function Dashboard({ owner: ownerKey, readOnly = false }: { owner: Public
           >
             <div className="mx-auto flex max-w-[960px] flex-col gap-3 rounded-3xl border border-line bg-[var(--frame)] p-3 shadow-[inset_0_1px_0_var(--frame-highlight),0_24px_48px_-20px_rgb(var(--shadow-ink)/0.45)] backdrop-blur-xl sm:flex-row sm:items-center sm:gap-6 sm:pl-6">
               <div className="min-w-0 flex-1" aria-live="polite">
-                <p className="flex items-baseline gap-2">
-                  <span className="text-14 text-mid">You get</span>
+                {waiting && <p className="text-12 text-warn">{waiting.symbol || shortAddress(waiting.mint)} stays in your wallet. Select another balance worth at least ${GROUP_SWAP_MIN_USD} to swap both.</p>}
+                {overLimit && <p className="text-12 text-warn">Select up to {SWAP_LIMIT} swaps at a time.</p>}
+                {swapCount > 0 && swapEstimate === null && !demo && <p className="text-12 text-warn">Swap proceeds will appear at review.</p>}
+                {separateAmounts.length > 0 && <p className="truncate font-mono text-14 text-accent-ink" title={separateAmounts.join(" + ")}>{separateAmounts.join(" + ")}</p>}
+                {!rewardsOnly && <p className="flex items-baseline gap-2">
+                  <span className="text-14 text-mid">{swapCount || chosen.length ? "Estimated return" : "You get"}</span>
                   <span className="font-mono text-20 text-accent-ink tnum">
-                    <AnimatedNumber value={Math.max(0, selection.netLamports - minNetworkFee)} format={fmtSol} />
+                    <AnimatedNumber value={estimatedSol} format={fmtSol} />
                   </span>
                   <span className="text-14 text-accent-dim">SOL</span>
-                </p>
+                </p>}
                 <p className="mt-0.5 truncate text-12 text-meta tnum">
-                  {plural(selection.closable, "account")}
+                  {rewardsOnly ? plural(chosen.length, "claim") : `${chosen.length ? plural(chosen.length, "claim") + " · " : ""}${plural(selection.closable, "account")}`}
+                  {swapCount > 0 && <span className="text-accent-ink"> · {plural(swapCount, "swap")} to review</span>}
                   {selection.burns > 0 && <span className="text-warn"> · burns {selection.burns} {selection.burns === 1 ? "token" : "tokens"}</span>}
                   {insufficientSol && <span className="text-warn"> · add 0.00001 SOL for network fees</span>}
-                  {readOnly && " · read-only preview"}
+                  {demo ? " · Demo" : readOnly && " · read-only preview"}
                 </p>
               </div>
               <SlideToConfirm
                 className="w-full sm:w-[340px]"
-                label={selection.closable === 0 ? "Select accounts to claim" : `Slide to claim ${formatSol(Math.max(0, selection.netLamports - minNetworkFee))} SOL`}
-                disabled={readOnly || selection.closable === 0 || busy || insufficientSol}
-                resetKey={`${close.state.status}-${selection.closable}`}
-                onConfirm={() => void close.prepare(selectedAccounts)}
+                label={demo && hasSelection ? `Slide to claim ${formatSol(estimatedSol)} SOL` : chosen.length ? "Slide to review selection" : swapCount ? `Slide to review ${plural(swapCount, "swap")}` : selection.closable === 0 ? "Select accounts to claim" : `Slide to claim ${formatSol(estimatedSol)} SOL`}
+                disabled={(!demo && !canSign) || !hasSelection || busy || insufficientSol || overLimit}
+                resetKey={`${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
+                onConfirm={reviewSelected}
               />
             </div>
           </motion.div>
         )}
       </AnimatePresence>
 
+      {review && <Review target={owner} jobs={review.jobs}
+        onComplete={(completed) => {
+          setReview(null);
+          if (review.setup) {
+            setSetupDone(true);
+            rescan();
+            return;
+          }
+          setReceipts(completed);
+          window.scrollTo({ top: 0, behavior: "instant" });
+        }}
+        finish={(refresh) => {
+          setReview(null);
+          if (refresh) rescan();
+        }}
+      />}
       <CloseFlow
         state={close.state}
         owner={owner}
