@@ -16,8 +16,8 @@ export type Range = "day" | "month" | "year";
 export interface ClaimPoint {
   time: number; // unix seconds
   receivedLamports: number;
-  closed: number;
-  burned: number;
+  closed: number | null;
+  burned: number | null;
 }
 
 interface Bucket {
@@ -26,10 +26,10 @@ interface Bucket {
   long: string;
   lamports: number;
   claims: number;
-  closed: number;
+  closed: number | null;
 }
 
-const H = 260;
+const H = 185;
 const PAD = { top: 16, right: 8, bottom: 30, left: 52 };
 const R = 5; // rounded data end; the baseline stays flat (clipped)
 
@@ -71,7 +71,7 @@ function buckets(points: ClaimPoint[], range: Range): Bucket[] {
     if (!b) continue;
     b.lamports += Math.max(0, p.receivedLamports);
     b.claims += 1;
-    b.closed += p.closed;
+    b.closed = b.closed == null || p.closed == null ? null : b.closed + p.closed;
   }
   return out;
 }
@@ -84,7 +84,9 @@ function scaleMax(v: number): number {
   return step * exp;
 }
 
-export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Range }) {
+export function ClaimsChart({ points, range, count = false, color = "var(--chart-bar)", loading = false }: {
+  points: ClaimPoint[]; range: Range; count?: boolean; color?: string; loading?: boolean;
+}) {
   const reduce = useReducedMotion();
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -100,7 +102,9 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
   }, []);
 
   const data = useMemo(() => buckets(points, range), [points, range]);
-  const max = scaleMax(Math.max(0, ...data.map((b) => b.lamports)));
+  const value = (b: Bucket) => count ? b.claims : b.lamports;
+  const peak = Math.max(0, ...data.map(value));
+  const max = count ? Math.max(2, Math.ceil(peak / 2) * 2) : scaleMax(peak);
   const innerW = Math.max(0, width - PAD.left - PAD.right);
   const innerH = H - PAD.top - PAD.bottom;
   const base = PAD.top + innerH;
@@ -109,19 +113,19 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
   const y = (v: number) => base - (v / max) * innerH;
   const half = max / 2e9; // the middle gridline, in SOL: show it exactly
   const axisDigits = max < 0.1e9 || Math.abs(half * 100 - Math.round(half * 100)) > 1e-9 ? 3 : 2;
-  const labelEvery = data.length > 15 ? 5 : 1;
-  const empty = data.every((b) => b.lamports === 0);
+  const labelEvery = data.length > 15 ? 5 : width < 500 ? 2 : 1;
+  const empty = peak === 0;
   const h = hover === null ? null : data[hover];
   const spring = reduce ? { duration: 0 } : { type: "spring" as const, stiffness: 170, damping: 22, mass: 0.9 };
 
   return (
     <div ref={wrap} className="relative" onMouseLeave={() => setHover(null)}>
       {width > 0 && (
-        <svg width={width} height={H} role="img" aria-label={`SOL reclaimed per ${range}`} className="block overflow-visible">
+        <svg width={width} height={H} role="img" aria-label={`${count ? "Transactions" : "SOL received"} per ${range}`} className="block overflow-visible">
           <defs>
             <linearGradient id="bar-fill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--chart-bar)" />
-              <stop offset="100%" stopColor="var(--chart-bar)" stopOpacity="0.55" />
+              <stop offset="0%" stopColor={color} />
+              <stop offset="100%" stopColor={color} stopOpacity="0.55" />
             </linearGradient>
             <clipPath id="plot">
               <rect x={PAD.left} y={0} width={innerW} height={base} />
@@ -147,7 +151,7 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.3 }}
                 >
-                  {formatSol(max * f, axisDigits)}
+                  {count ? max * f : formatSol(max * f, axisDigits)}
                 </motion.text>
               </AnimatePresence>
             </g>
@@ -168,7 +172,7 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
           <g clipPath="url(#plot)">
             <AnimatePresence initial={!reduce}>
               {data.map((b, i) => {
-                const top = b.lamports > 0 ? Math.min(y(b.lamports), base - 2) : base;
+                const top = value(b) > 0 ? Math.min(y(value(b)), base - 2) : base;
                 return (
                   <motion.rect
                     key={i}
@@ -204,7 +208,7 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
                 onFocus={() => setHover(i)}
                 onBlur={() => setHover(null)}
                 tabIndex={b.claims > 0 ? 0 : -1}
-                aria-label={`${b.long}: ${formatSol(b.lamports)} SOL from ${b.claims} claims`}
+                aria-label={`${b.long}: ${formatSol(b.lamports)} SOL from ${b.claims} transactions`}
               />
               {i % labelEvery === 0 && (
                 <motion.text
@@ -225,7 +229,7 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
         </svg>
       )}
 
-      {empty && <p className="pointer-events-none absolute inset-x-0 top-[38%] text-center text-14 text-meta">No claims in this period yet</p>}
+      {empty && <p className="pointer-events-none absolute inset-x-0 top-[38%] text-center text-14 text-meta">{loading ? "Checking activity…" : count ? "No transactions in this period" : "No SOL received in this period"}</p>}
 
       {/* Tooltip: glides between columns */}
       <AnimatePresence>
@@ -241,7 +245,7 @@ export function ClaimsChart({ points, range }: { points: ClaimPoint[]; range: Ra
             <p className="text-meta">{h.long}</p>
             <p className="mt-1 font-mono text-14 text-accent-ink tnum">+{formatSol(h.lamports)} SOL</p>
             <p className="text-mid tnum">
-              {h.claims} {h.claims === 1 ? "claim" : "claims"} · {h.closed} accounts
+              {h.claims} {h.claims === 1 ? "transaction" : "transactions"}{h.closed != null && ` · ${h.closed} accounts`}
             </p>
           </motion.div>
         )}
