@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test:discover": "node --import tsx --test scripts/discover.test.ts scripts/harvest.test.ts scripts/walletBatch.test.ts scripts/history.test.ts",
+    "test:discover": "node --import tsx --test scripts/discover.test.ts scripts/harvest.test.ts scripts/walletBatch.test.ts scripts/history.test.ts scripts/portfolio.test.ts",
     "check:release": "tsx scripts/check-release.ts",
     "scan": "tsx scripts/scan-cli.ts"
   },
