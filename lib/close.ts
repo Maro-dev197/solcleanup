@@ -48,7 +48,7 @@ import {
 } from "./config";
 import { mustPreserve, rewardFeeFor } from "./cleanup";
 import { fetchPrices } from "./market";
-import { BatchSigningError, signBatch, signReviewed, type ConfirmNetworkFee, type FeeQuote } from "./walletBatch";
+import { BatchSigningError, checkWalletBlockhash, signBatch, signReviewed, type ConfirmNetworkFee, type FeeQuote } from "./walletBatch";
 import { sendWalletClose, type CloseSender } from "./walletClose";
 import { computeIssue, sizeIssue, walletByteLimit } from "./walletBudget";
 import { decodeError, isUserRejection } from "./errors";
@@ -133,6 +133,7 @@ export interface ExecutionProgress {
 export interface SigningWallet {
   publicKey: PublicKey;
   sendClose?: CloseSender;
+  sendCreator?: CloseSender;
   confirmNetworkFee?: ConfirmNetworkFee;
   signTransaction?: <T extends VersionedTransaction>(tx: T) => Promise<T>;
   signAllTransactions?: <T extends VersionedTransaction>(txs: T[]) => Promise<T[]>;
@@ -582,6 +583,7 @@ export async function sendAndConfirm(
   raw: Uint8Array,
   lastValidBlockHeight: number,
   onBroadcast?: (signature: string) => void,
+  refreshedBlockhash?: string,
 ): Promise<{ signature: string; err: unknown }> {
   const options = { skipPreflight: false, preflightCommitment: "confirmed" as const, maxRetries: 0 };
   const signature = await connection.sendRawTransaction(raw, options);
@@ -593,20 +595,24 @@ export async function sendAndConfirm(
     if (status?.err) return { signature, err: status.err };
     if (status && (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized")) return { signature, err: null };
     const now = Date.now();
-    if (now - lastSend >= 2000) {
-      lastSend = now;
-      void connection.sendRawTransaction(raw, options).catch(() => undefined);
-    }
     if (now - lastHeightCheck >= 2000) {
       lastHeightCheck = now;
-      const height = await connection.getBlockHeight("confirmed");
-      if (height > lastValidBlockHeight) {
+      // The reviewed block's height still bounds submission. Once sent, track
+      // the signed blockhash so a newer wallet hash isn't reported expired early.
+      const expired = refreshedBlockhash
+        ? !(await connection.isBlockhashValid(refreshedBlockhash, { commitment: "confirmed" })).value
+        : await connection.getBlockHeight("confirmed") > lastValidBlockHeight;
+      if (expired) {
         // One last look in case it landed in the final slot.
         const last = (await connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
         if (last?.err) return { signature, err: last.err };
         if (last?.confirmationStatus === "confirmed" || last?.confirmationStatus === "finalized") return { signature, err: null };
-        throw new Error("Transaction expired: block height exceeded");
+        throw new Error("Transaction expired: blockhash no longer valid");
       }
+    }
+    if (now - lastSend >= 2000) {
+      lastSend = now;
+      void connection.sendRawTransaction(raw, options).catch(() => undefined);
     }
     await sleep(400);
   }
@@ -690,6 +696,7 @@ export async function executePlan(
       emit("signing", position);
       signed = await signReviewed(wallet, tx, { connection, current, quotes: [quote] });
       if (!current()) break;
+      if (quote.refreshedBlockhash) await checkWalletBlockhash(connection, quote.refreshedBlockhash);
       if (quote.adjustedFee !== undefined && await connection.getBlockHeight("confirmed") > lastValidBlockHeight)
         throw new BatchSigningError("Approval expired. Rescan before signing.");
       if (!current()) break;
@@ -705,7 +712,8 @@ export async function executePlan(
     emit("sending", position);
     let signature: string | null = null;
     try {
-      const sent = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight, (sig) => { signature = sig; });
+      const sent = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight, (sig) => { signature = sig; },
+        quote.refreshedBlockhash);
       signature = sent.signature;
       if (sent.err) throw sent.err;
       closed += batch.accounts.length;
@@ -785,8 +793,10 @@ async function executeAllAtOnce(
     emit("sending", i + 1);
     let signature: string | null = null;
     try {
+      const hash = quotes[i]!.refreshedBlockhash;
+      if (hash) await checkWalletBlockhash(connection, hash);
       if (!await valid()) throw new BatchSigningError("Wallet changed or request expired. Rescan for remaining accounts.");
-      const sent = await sendAndConfirm(connection, signed[i]!.serialize(), lastValidBlockHeight, (sig) => { signature = sig; });
+      const sent = await sendAndConfirm(connection, signed[i]!.serialize(), lastValidBlockHeight, (sig) => { signature = sig; }, hash);
       if (sent.err) throw sent.err;
       closed += batch.accounts.length;
       recovered += batch.rentLamports - batch.feeLamports - (quotes[i]!.adjustedFee ?? quotes[i]!.fee);
