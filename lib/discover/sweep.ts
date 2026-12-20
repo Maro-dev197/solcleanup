@@ -1,0 +1,135 @@
+import {
+  type Connection, Keypair, PublicKey, ComputeBudgetProgram, SystemProgram, TransactionInstruction,
+} from "@solana/web3.js";
+import {
+  createAssociatedTokenAccountInstruction, createCloseAccountInstruction, createTransferCheckedInstruction,
+  ExtensionType, getAssociatedTokenAddressSync, getExtensionTypes, getAccountLen, getAccountTypeOfMintType,
+  TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, unpackAccount, unpackMint,
+} from "@solana/spl-token";
+import { FEE_WALLET, FEE_PERCENT_LABEL, SWAP_BPS, SWAP_PERCENT_LABEL, WSOL_MINT } from "../config";
+import { feeFor, type ScannedAccount } from "../scan";
+import { eligible, swapFeeFor } from "../cleanup";
+import { shortAddress } from "../format";
+import { u64, units } from "./balances";
+import { type Action, requireCheck, ReviewError, sol } from "./transaction";
+
+const jupiter = new PublicKey("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
+const wsol = new PublicKey(WSOL_MINT);
+const feeWallet = new PublicKey(FEE_WALLET);
+const feeAta = getAssociatedTokenAddressSync(wsol, feeWallet);
+const slippage = 50;
+const supportedExtensions = new Set([
+  ExtensionType.MintCloseAuthority, ExtensionType.MetadataPointer, ExtensionType.TokenMetadata,
+]);
+
+type Route = {
+  inputMint: string; outputMint: string; inAmount: string; outAmount: string; otherAmountThreshold: string;
+  swapMode: string; slippageBps: number; priceImpactPct: string;
+  swapInstruction: { programId: string; data: string; accounts: { pubkey: string; isSigner: boolean; isWritable: boolean }[] };
+  addressesByLookupTableAddress: Record<string, string[]>;
+};
+
+// Accept only exact-input RouteV2. Do not execute Jupiter's setup, cleanup, tip or other instructions.
+// Jupiter receives a fresh isolated authority. It never gets the wallet signer or its source account.
+export function validateRoute(route: Route, a: ScannedAccount, owner: PublicKey, trader: PublicKey, nativeFee: boolean) {
+  const input = new PublicKey(a.mint);
+  const program = new PublicKey(a.programId);
+  const source = getAssociatedTokenAddressSync(input, trader, false, program);
+  const output = getAssociatedTokenAddressSync(wsol, trader);
+  const swap = route.swapInstruction;
+  const message = "Jupiter returned an unsupported route. Try a different quote.";
+  requireCheck(route.inputMint === a.mint && route.outputMint === WSOL_MINT && route.inAmount === a.amountRaw &&
+    route.slippageBps === slippage && route.swapMode === "ExactIn" && swap.programId === jupiter.toBase58(), message);
+  const data = Buffer.from(swap.data, "base64");
+  const out = BigInt(route.outAmount);
+  const minimum = out * BigInt(10_000 - slippage) / 10_000n;
+  requireCheck(minimum > 0n && BigInt(route.otherAmountThreshold) >= minimum &&
+    BigInt(route.otherAmountThreshold) <= minimum + 1n && Math.abs(Number(route.priceImpactPct)) <= 0.05,
+    "No safe quote within the price impact limit.");
+  requireCheck(data.length >= 34 && data.subarray(0, 8).toString("hex") === "bb64facc31c4af14" &&
+    u64(data, 8) === BigInt(a.amountRaw) && u64(data, 16) === out && data.readUInt16LE(24) === slippage &&
+    data.readUInt16LE(26) === (nativeFee ? 0 : SWAP_BPS) && data.readUInt16LE(28) === 0, message);
+  const keys = swap.accounts.map((k) => ({ pubkey: new PublicKey(k.pubkey), isSigner: k.isSigner, isWritable: k.isWritable }));
+  const expected = [trader, source, output, input, wsol, program, TOKEN_PROGRAM_ID, jupiter,
+    PublicKey.findProgramAddressSync([Buffer.from("__event_authority")], jupiter)[0], jupiter];
+  if (!nativeFee) expected.push(feeAta);
+  requireCheck(expected.every((key, i) => keys[i]?.pubkey.equals(key)) && keys[0]?.isSigner &&
+    keys[1]?.isWritable && keys[2]?.isWritable && keys.every((k) =>
+      (!k.isSigner || k.pubkey.equals(trader)) && !k.pubkey.equals(owner) && k.pubkey.toBase58() !== a.address), message);
+  return { swap: new TransactionInstruction({ programId: jupiter, keys, data }), source, output, minimum, out };
+}
+
+export async function sweep(connection: Connection, owner: PublicKey, a: ScannedAccount, solPrice: number | null): Promise<Action> {
+  requireCheck(eligible(a) && Number.isSafeInteger(a.lamports), "This balance cannot be swapped. It will stay in your wallet.");
+  const program = new PublicKey(a.programId);
+  requireCheck(program.equals(TOKEN_PROGRAM_ID) || program.equals(TOKEN_2022_PROGRAM_ID));
+  const input = new PublicKey(a.mint);
+  const account = new PublicKey(a.address);
+  const raw = BigInt(a.amountRaw);
+  const read = async () => {
+    const [sourceInfo, mintInfo, feeInfo] = await connection.getMultipleAccountsInfo([account, input, feeAta], "confirmed");
+    requireCheck(sourceInfo && mintInfo && sourceInfo.lamports === a.lamports);
+    const token = unpackAccount(account, sourceInfo, program);
+    const mint = unpackMint(input, mintInfo, program);
+    requireCheck(token.owner.equals(owner) && token.mint.equals(input) && token.isInitialized && !token.isFrozen &&
+      token.amount === raw && (!token.closeAuthority || token.closeAuthority.equals(owner)) && mint.decimals === a.decimals);
+    requireCheck(getExtensionTypes(mint.tlvData).every((ext) => supportedExtensions.has(ext)),
+      "This token uses extensions that Sweep & Swap cannot safely handle.");
+    if (feeInfo) {
+      const vault = unpackAccount(feeAta, feeInfo);
+      requireCheck(vault.owner.equals(feeWallet) && vault.mint.equals(wsol) && !vault.isFrozen && vault.isInitialized);
+    }
+    return { nativeFee: !feeInfo, size: program.equals(TOKEN_PROGRAM_ID) ? 165 : getAccountLen([ExtensionType.ImmutableOwner, ...getExtensionTypes(mint.tlvData).map(getAccountTypeOfMintType)]) };
+  };
+  const { nativeFee, size } = await read();
+  const signer = Keypair.generate();
+  const trader = signer.publicKey;
+  const params = new URLSearchParams({
+    inputMint: a.mint, outputMint: WSOL_MINT, amount: a.amountRaw, taker: trader.toBase58(),
+    slippageBps: String(slippage), wrapAndUnwrapSol: "false", maxAccounts: "32", maxBytes: "850",
+    ...(!nativeFee ? { platformFeeBps: String(SWAP_BPS), feeAccount: feeAta.toBase58() } : {}),
+  });
+  const expires = Date.now() + 90_000;
+  const response = await fetch("https://api.jup.ag/swap/v2/build?" + params, { cache: "no-store", signal: AbortSignal.timeout(12000) });
+  if (!response.ok) throw new ReviewError(response.status === 429 ? "Jupiter is busy. Try again in a moment." : "No Jupiter route available for this balance.");
+  const route: Route = await response.json();
+  const { swap, source, output, minimum, out } = validateRoute(route, a, owner, trader, nativeFee);
+  if (solPrice && a.valueUsd) requireCheck(Number(minimum) / 1e9 * solPrice >= a.valueUsd * 0.9,
+    "This quote is too far below the scanned value.");
+  const lookup = Object.keys(route.addressesByLookupTableAddress ?? {});
+  requireCheck(lookup.length <= 8);
+  const tables = await Promise.all(lookup.map(async (key) => {
+    const { value } = await connection.getAddressLookupTable(new PublicKey(key), { commitment: "confirmed" });
+    requireCheck(value && value.isActive(), "This route expired. Try again.");
+    return value;
+  }));
+  const rentFee = feeFor(a.lamports);
+  const swapFee = nativeFee ? swapFeeFor(minimum) : 0n;
+  const swapRentLamports = a.lamports - rentFee;
+  const minimumGain = minimum - swapFee + BigInt(swapRentLamports);
+  const deposit = await connection.getMinimumBalanceForRentExemption(165, "confirmed") +
+    await connection.getMinimumBalanceForRentExemption(size, "confirmed");
+  const close = (key: PublicKey, authority: PublicKey, tokenProgram = TOKEN_PROGRAM_ID) =>
+    createCloseAccountInstruction(key, owner, authority, [], tokenProgram);
+  const instructions = [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 800_000 }),
+    createAssociatedTokenAccountInstruction(owner, source, trader, input, program),
+    createAssociatedTokenAccountInstruction(owner, output, trader, wsol),
+    createTransferCheckedInstruction(account, input, source, owner, raw, a.decimals, [], program),
+    swap,
+    close(source, trader, program), close(output, trader), close(account, owner, program),
+    SystemProgram.transfer({ fromPubkey: owner, toPubkey: feeWallet, lamports: BigInt(rentFee) + swapFee }),
+  ];
+  return {
+    title: "Swap " + (a.symbol || shortAddress(a.mint)) + " for SOL", swapRentLamports, signer, tables, instructions, minimumGain, expires,
+    recheck: async () => { requireCheck((await read()).nativeFee === nativeFee); },
+    details: [
+      ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],
+      ["Token mint", a.mint], ["Source to close", shortAddress(a.address)],
+      ["Quoted swap", sol(out)], ["Minimum swap · 0.5% slippage", sol(minimum)],
+      ["Swap fee · " + SWAP_PERCENT_LABEL, nativeFee ? sol(swapFee) + " on minimum" : "Included by Jupiter"],
+      ["Account rent", sol(a.lamports)], ["Rent fee · " + FEE_PERCENT_LABEL, sol(rentFee)],
+      ["Temporary deposit · returned", sol(deposit)],
+    ],
+  };
+}
