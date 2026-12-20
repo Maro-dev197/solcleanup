@@ -8,8 +8,9 @@
  * referrer's wallet. The claimer's wallet is not stored.
  */
 import { NextResponse } from "next/server";
-import { Connection, type ParsedInstruction, type PartiallyDecodedInstruction } from "@solana/web3.js";
-import { db, serverRpcUrl } from "@/lib/server/db";
+import type { ParsedInstruction, PartiallyDecodedInstruction } from "@solana/web3.js";
+import { db } from "@/lib/server/db";
+import { historyConnection } from "@/lib/server/historyRpc";
 import { LIMITS, rateLimit } from "@/lib/server/rateLimit";
 import { logSecurityEvent } from "@/lib/server/security";
 import { FEE_WALLET, REFERRAL_CODE_RE, REFERRAL_SHARE_MAX_BPS } from "@/lib/config";
@@ -50,10 +51,14 @@ export async function POST(req: Request) {
   const referrerWallet: string = ref.data.wallet;
 
   // The transaction may take a moment to be visible to this RPC.
-  const connection = new Connection(serverRpcUrl(), "confirmed");
+  const connection = historyConnection();
   let tx = null;
   for (let i = 0; i < 5 && !tx; i++) {
-    tx = await connection.getParsedTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }).catch(() => null);
+    try {
+      tx = await connection.getParsedTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+    } catch {
+      return NextResponse.json({ error: "Couldn’t verify the transaction right now" }, { status: 502 });
+    }
     if (!tx) await sleep(1500);
   }
   if (!tx) return NextResponse.json({ error: "Transaction not found yet" }, { status: 404 });
