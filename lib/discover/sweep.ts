@@ -122,6 +122,7 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
   ];
   return {
     title: "Swap " + (a.symbol || shortAddress(a.mint)) + " for SOL", swapRentLamports, signer, tables, instructions, minimumGain, expires,
+    closeCount: 3,
     recheck: async () => { requireCheck((await read()).nativeFee === nativeFee); },
     details: [
       ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],
