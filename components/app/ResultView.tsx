@@ -89,7 +89,7 @@ function SuccessBadge({ reduce }: { reduce: boolean }) {
 type ResultProps = { solPriceUsd: number | null; onRescan: () => void };
 
 export function ResultView({ outcomes, plan, ...props }: ResultProps & { outcomes: BatchOutcome[]; plan: Plan }) {
-  const network = plan.ready.filter((b) => outcomes.some((o) => o.ok && o.index === b.index))
+  const network = plan.ready.filter((b) => outcomes.some((o) => o.ok && o.index === b.index && o.netLamports === undefined))
     .reduce((s, b) => s + b.networkFeeLamports, 0);
   return <ResultContent outcomes={outcomes} network={network} {...props} />;
 }
@@ -125,8 +125,11 @@ export function ClaimResultView({ receipts, owner, ...props }: ResultProps & { r
     retry={retry ? () => { setRetry(false); setAttempt((n) => n + 1); } : undefined} />;
 }
 
-const receiptAmount = (o: BatchOutcome | ClaimReceipt) =>
-  "netLamports" in o ? o.netLamports : Math.max(0, o.rentLamports - o.feeLamports);
+function receiptAmount(o: BatchOutcome | ClaimReceipt) {
+  if (!o.ok) return 0;
+  if ("rentLamports" in o) return o.netLamports ?? Math.max(0, o.rentLamports - o.feeLamports);
+  return o.netLamports;
+}
 
 function receiptLabel(amount: number) {
   const digits = amount !== 0 && Math.abs(amount) < 50_000 ? 9 : 4;
@@ -145,6 +148,7 @@ export function ResultContent({ outcomes, network, solPriceUsd, onRescan, retry,
   const swapRent = ok.reduce((sum, o) => sum + ("swapRentLamports" in o ? o.swapRentLamports ?? 0 : 0), 0);
   const closed = ok.reduce((s, o) => s + o.accounts, 0);
   const allFailed = ok.length === 0;
+  const unverified = failed.some(o => o.unverified);
   const sol = (n: number) => formatSol(n, net > 0 && net < 50_000 ? 9 : 4);
   const subtitle = estimated
     ? (retry ? "Estimated amount · receipts unavailable" : "Estimated amount · checking receipts")
@@ -174,7 +178,7 @@ export function ResultContent({ outcomes, network, solPriceUsd, onRescan, retry,
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5, ease, delay: 0.5 }}
         >
-          {allFailed ? "No accounts were closed" : failed.length > 0 ? "Partly done. Here's what landed" : tokens && !net ? "Rewards claimed" : "SOL reclaimed"}
+          {unverified ? (allFailed ? "Claim status unknown" : "Some claims are still unverified") : allFailed ? "No accounts were closed" : failed.length > 0 ? "Partly done. Here's what landed" : tokens && !net ? "Rewards claimed" : "SOL reclaimed"}
         </motion.h1>
 
         {!allFailed && (
@@ -254,9 +258,9 @@ export function ResultContent({ outcomes, network, solPriceUsd, onRescan, retry,
                   <span className="sr-only">(view on Solscan)</span>
                 </a>
               ) : (
-                <span className="ml-auto font-mono text-12 text-meta">{demo ? "Sample" : "not sent"}</span>
+                <span className="ml-auto font-mono text-12 text-meta">{demo ? "Sample" : !o.ok && o.unverified ? "unverified" : "not sent"}</span>
               )}
-              {!o.ok && <p className="w-full pl-9 text-12 text-meta">{o.error}. Nothing was charged for this one.</p>}
+              {!o.ok && <p className="w-full pl-9 text-12 text-meta">{o.error}{!o.signature && !o.unverified && ". Nothing was charged for this one."}</p>}
             </li>
           ))}
         </motion.ul>
@@ -270,7 +274,7 @@ export function ResultContent({ outcomes, network, solPriceUsd, onRescan, retry,
         >
           <Button variant={allFailed ? "primary" : "secondary"} onClick={onRescan}>
             <RotateCw size={16} strokeWidth={1.5} aria-hidden />
-            {demo ? "Replay animation" : failed.length > 0 ? "Rescan and retry" : "Rescan wallet"}
+            {demo ? "Replay animation" : failed.length > 0 && !unverified ? "Rescan and retry" : "Rescan wallet"}
           </Button>
           {!allFailed && (
             <>
