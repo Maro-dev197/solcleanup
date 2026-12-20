@@ -1,14 +1,16 @@
 "use client";
 
 /**
- * Dense, sortable, paginated account table. Only empty, unprotected rows have
- * an enabled checkbox; everything else shows why it is untouchable.
+ * Account actions and protocol claims share selection and pagination.
  */
 import { motion, useReducedMotion } from "framer-motion";
 import { ArrowDown, ArrowUp, ExternalLink, Gem, Snowflake } from "lucide-react";
-import type { ScannedAccount } from "@/lib/scan";
-import { formatAmount, formatSol, formatUsd, shortAddress } from "@/lib/format";
-import { VALUE_THRESHOLD_USD, solscanAccount } from "@/lib/config";
+import { rowKey, rewardUsd, type TableRow, type RewardRow } from "@/lib/discover/selection";
+import { sourceInfo } from "@/components/scan/Rewards";
+
+import { formatAmount, formatSol, formatBalanceUsd, formatUsd, shortAddress } from "@/lib/format";
+import { VALUE_THRESHOLD_USD, WSOL_MINT, solscanToken, solscanAccount } from "@/lib/config";
+import { eligible } from "@/lib/cleanup";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TokenLogo } from "@/components/ui/TokenLogo";
 
@@ -19,7 +21,8 @@ export interface Sort {
 }
 
 interface Props {
-  rows: ScannedAccount[];
+  rows: TableRow[];
+  prices: Map<string, number>;
   selected: Set<string>;
   onToggle: (address: string) => void;
   onTogglePage: (select: boolean) => void;
@@ -66,22 +69,22 @@ function SortHeader({
   );
 }
 
-export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onSort, animationKey, disabled }: Props) {
+export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, sort, onSort, animationKey, disabled }: Props) {
   const reduce = useReducedMotion();
-  const selectableOnPage = rows.filter((r) => r.closable && r.status !== "protected");
-  const allOnPageSelected = selectableOnPage.length > 0 && selectableOnPage.every((r) => selected.has(r.address));
-  const someOnPageSelected = selectableOnPage.some((r) => selected.has(r.address));
+  const selectableOnPage = rows.filter((r) => r.kind === "reward" || (r.closable && r.status !== "protected"));
+  const allOnPageSelected = selectableOnPage.length > 0 && selectableOnPage.every((r) => selected.has(rowKey(r)));
+  const someOnPageSelected = selectableOnPage.some((r) => selected.has(rowKey(r)));
 
   return (
     <div className="overflow-hidden rounded-2xl border border-line bg-raised">
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[320px] border-collapse text-14" aria-label="Token accounts">
+        <table className="w-full min-w-[320px] border-collapse text-14" aria-label="Token accounts and rewards">
           <thead className="border-b border-line">
             <tr>
               <th scope="col" className="h-10 w-12 pl-4 pr-1 text-left">
                 <input
                   type="checkbox"
-                  aria-label="Select all closable accounts on this page"
+                  aria-label="Select eligible accounts and rewards on this page"
                   className="size-4 cursor-pointer accent-[var(--text-hi)] disabled:cursor-not-allowed"
                   checked={allOnPageSelected}
                   ref={(el) => {
@@ -91,7 +94,7 @@ export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onS
                   onChange={(e) => onTogglePage(e.target.checked)}
                 />
               </th>
-              <SortHeader label="Token" k="token" sort={sort} onSort={onSort} />
+              <SortHeader label="Token or protocol" k="token" sort={sort} onSort={onSort} />
               <SortHeader label="Balance" k="balance" sort={sort} onSort={onSort} align="right" className="hidden md:table-cell" />
               <SortHeader label="Value" k="value" sort={sort} onSort={onSort} align="right" className="hidden md:table-cell" />
               <SortHeader label="Rent" k="rent" sort={sort} onSort={onSort} align="right" />
@@ -100,9 +103,13 @@ export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onS
           </thead>
           <tbody>
             {rows.map((a, i) => {
-              const isSelected = selected.has(a.address);
+              if (a.kind === "reward") return (
+                <RewardLine key={a.id} row={a} prices={prices} checked={selected.has(a.id)} disabled={disabled} onToggle={onToggle} />
+              );
+              const isSelected = a.closable && selected.has(a.address);
               const label = a.symbol || shortAddress(a.mint);
               // Frozen by the token issuer (pNFTs are frozen by design and are not shown as such).
+              const swap = eligible(a);
               const frozen = a.frozen && a.kind === "token";
               // Worth $2 or more: marked and tinted so it is never burned by accident.
               const valuable = a.kind === "token" && (a.valueUsd ?? 0) >= VALUE_THRESHOLD_USD;
@@ -128,7 +135,7 @@ export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onS
                       checked={isSelected}
                       disabled={disabled || !a.closable}
                       onChange={() => onToggle(a.address)}
-                      aria-label={a.status === "protected" && a.closable ? `Select ${label} to burn and close (protected: ${a.reasons.join(", ")})` : a.burn ? `Select ${label} to burn the dust and close` : a.closable ? `Select ${label} account for closing` : `${label} — cannot be closed: ${a.reasons.join(", ")}`}
+                      aria-label={swap ? `Select ${label} to swap to SOL and close` : a.status === "protected" && a.closable ? `Select ${label} to burn and close (protected: ${a.reasons.join(", ")})` : a.burn ? `Select ${label} to burn the dust and close` : a.closable ? `Select ${label} account for closing` : `${label} — cannot be closed: ${a.reasons.join(", ")}`}
                     />
                   </td>
                   <td className="px-3 py-1.5">
@@ -147,15 +154,10 @@ export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onS
                             {label}
                           </span>
                           {a.program === "token2022" && <span className="shrink-0 font-mono text-12 text-meta">2022</span>}
-                          {a.kind === "pump" && (
-                            <span className="shrink-0 font-mono text-12 text-meta" title="Reward account created by pump.fun on your first trade. Closed through pump.fun's own program; pump.fun re-creates it on your next trade there.">
-                              reward account
-                            </span>
-                          )}
                           {valuable && (
                             <span
                               className="inline-flex shrink-0 items-center gap-1 rounded-full border border-valuable/40 bg-valuable/10 px-2 py-0.5 text-[11px] font-medium tracking-wide text-valuable uppercase"
-                              title={`Worth about ${formatUsd(a.valueUsd)}. Burning it destroys that value.`}
+                              title={`Worth about ${formatBalanceUsd(a.valueUsd)}. Excluded from burns.`}
                             >
                               <Gem size={10} strokeWidth={2.25} aria-hidden />${VALUE_THRESHOLD_USD}+
                             </span>
@@ -185,12 +187,13 @@ export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onS
                   </td>
                   <td className="hidden px-3 text-right font-mono text-mid tnum md:table-cell">{formatAmount(a.uiAmount)}</td>
                   <td className="hidden px-3 text-right font-mono text-mid tnum md:table-cell">
-                    {a.status === "empty" ? <span className="text-meta">—</span> : <span className={valuable ? "font-medium text-valuable" : undefined}>{formatUsd(a.valueUsd)}</span>}
+                    {a.kind === "pump" && a.closable ? formatUsd(prices.has(WSOL_MINT) ? a.lamports / 1e9 * prices.get(WSOL_MINT)! : null) : a.status === "empty" ? <span className="text-meta">—</span> : <span className={valuable ? "font-medium text-valuable" : undefined}>{formatBalanceUsd(a.valueUsd)}</span>}
                   </td>
-                  <td className={`px-3 text-right font-mono tnum ${a.closable ? "text-hi" : "text-meta"}`}>{formatSol(a.lamports, 5)}</td>
+                  <td className={`px-3 text-right font-mono tnum ${a.closable ? "text-hi" : "text-meta"}`}>{a.kind === "pump" ? (a.closable ? String(a.lamports / 1e9) : "—") : formatSol(a.lamports, 5)}</td>
                   <td className="hidden px-3 pr-4 sm:table-cell">
-                    <StatusBadge status={a.status} frozen={frozen} closable={a.closable} />
-                    {a.status !== "empty" && a.reasons[0] && (
+                    {swap ? <span className="inline-flex items-center gap-2 text-12 font-medium text-accent-ink"><span className="size-1.5 rounded-full bg-accent" />Swap to SOL</span>
+                      : <StatusBadge status={a.status} frozen={frozen} closable={a.closable} />}
+                    {!swap && a.status !== "empty" && a.reasons[0] && (
                       <p className="max-w-[220px] truncate text-12 text-meta" title={a.reasons.join(" · ")}>
                         {a.reasons[0]}
                       </p>
@@ -203,5 +206,45 @@ export function AccountTable({ rows, selected, onToggle, onTogglePage, sort, onS
         </table>
       </div>
     </div>
+  );
+}
+
+function RewardLine({ row, checked, onToggle, disabled, prices }: {
+  row: RewardRow; checked: boolean; onToggle: Props["onToggle"]; disabled?: boolean; prices: Map<string, number>;
+}) {
+  const { logo, title } = sourceInfo(row.source);
+  const account = row.items[0]?.account;
+  const usd = rewardUsd(row.items, prices);
+  const amounts = row.items.map(({ mint, amount }, i) => (
+    <span key={i} className="block [overflow-wrap:anywhere]">
+      {mint ? <a href={solscanToken(mint)} title={mint} target="_blank" rel="noopener noreferrer" className="hover:underline">{amount}</a> : amount}
+    </span>
+  ));
+  return (
+    <tr className={`border-b border-line last:border-b-0 ${checked ? "bg-[rgb(100_149_237/0.07)]" : "hover:bg-overlay/60"}`}>
+      <td className="relative h-12 w-12 pl-4 pr-1">
+        {checked && <span aria-hidden className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
+        <input type="checkbox" className="size-4 cursor-pointer accent-[var(--text-hi)]" checked={checked} disabled={disabled}
+          aria-label={`Claim ${title} · ${row.items.map((i) => i.amount).join(" + ")}`} onChange={() => onToggle(row.id)} />
+      </td>
+      <td className="px-3 py-2">
+        <div className="flex items-center gap-3">
+          <TokenLogo src={logo} label={title} />
+          <div className="min-w-0">
+            <div className="font-medium text-hi">{title}</div>
+            <div className="text-12 text-meta">{row.items[0]?.label} {account &&
+              <a className="font-mono hover:underline" href={solscanAccount(account)} target="_blank" rel="noopener noreferrer">{shortAddress(account)} ↗</a>}
+            </div>
+            <div className="mt-1 font-mono text-12 text-accent-ink md:hidden">{amounts}</div>
+          </div>
+        </div>
+      </td>
+      <td className="hidden max-w-[260px] px-3 py-2 text-right font-mono text-accent-ink tnum md:table-cell">{amounts}</td>
+      <td className="hidden px-3 text-right font-mono text-mid md:table-cell">{formatUsd(usd)}</td>
+      <td className="px-3 text-right text-meta">—</td>
+      <td className="hidden px-3 pr-4 sm:table-cell">
+        <span className="inline-flex items-center gap-2 text-12 font-medium text-accent-ink"><span className="size-1.5 rounded-full bg-accent" />Reward</span>
+      </td>
+    </tr>
   );
 }
