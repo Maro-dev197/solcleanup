@@ -8,9 +8,12 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
+    "test:discover": "node --import tsx --test scripts/discover.test.ts scripts/harvest.test.ts scripts/walletBatch.test.ts scripts/history.test.ts",
+    "check:release": "tsx scripts/check-release.ts",
     "scan": "tsx scripts/scan-cli.ts"
   },
   "dependencies": {
+    "@noble/curves": "^1.9.7",
     "@solana/spl-token": "^0.4.14",
     "@solana/wallet-adapter-base": "^0.9.27",
     "@solana/wallet-adapter-coinbase": "^0.1.23",
