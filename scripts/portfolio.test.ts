@@ -63,7 +63,32 @@ test("saved totals render before RPC, shared browser credentials are skipped, an
   assert.equal(calls, 1); // shared Helius credential is never sent
 });
 
-test("a rate-limited transaction preserves the indexed claim and marks the result incomplete", async (t) => {
+test("private RPC refresh never refetches indexed receipts or marks valid totals partial", async (t) => {
+  process.env.HISTORY_RPC_URL = "https://server.example.org";
+  t.after(() => { delete process.env.HISTORY_RPC_URL; });
+  const wallet = new PublicKey(new Uint8Array(32).fill(7)).toBase58();
+  const methods: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith("/rpc/hit_rate_limit")) return Response.json(true);
+    if (url.hostname === "index.example.org") {
+      if (url.searchParams.has("wallet")) return Response.json(Array.from({length: 91}, (_, i) => ({
+        signature: "saved-" + i, block_time: "2026-01-01T00:00:00Z", net_lamports: 200,
+      })));
+      return Response.json(url.searchParams.has("is_claim") ? [] : [{ signature: "last" }]);
+    }
+    const { id, method } = JSON.parse(String(init.body));
+    methods.push(method);
+    if (method === "getSignaturesForAddress") return Response.json({ id, jsonrpc: "2.0", result: [] });
+    return new Response("", {status: 429});
+  });
+  const body = await (await GET(new Request("https://example.org/api/portfolio?view=refresh&wallet=" + wallet))).json();
+  assert.deepEqual(methods, ["getSignaturesForAddress"]);
+  assert.equal(body.claims.length, 91);
+  assert.equal(body.partial, undefined);
+});
+
+test("a rate-limited new transaction preserves the indexed claim and marks the result incomplete", async (t) => {
   process.env.HISTORY_RPC_URL = "https://server.example.org";
   t.after(() => {
     delete process.env.HISTORY_RPC_URL;
@@ -78,7 +103,9 @@ test("a rate-limited transaction preserves the indexed claim and marks the resul
       return Response.json(url.searchParams.has("is_claim") ? [] : [{ signature: "last" }]);
     }
     const { id, method } = JSON.parse(String(init.body));
-    if (method === "getSignaturesForAddress") return Response.json({ id, jsonrpc: "2.0", result: [] });
+    if (method === "getSignaturesForAddress") return Response.json({ id, jsonrpc: "2.0", result: [
+      { signature: "new", slot: 88, blockTime: 1500, err: null, memo: null }
+    ] });
     return new Response("", { status: 429 });
   });
   const response = await GET(new Request("https://example.org/api/portfolio?wallet=" + wallet));
