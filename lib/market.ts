@@ -7,6 +7,7 @@
 import { JUPITER_PRICE_URL, JUPITER_TOKENS_URL, WSOL_MINT } from "./config";
 
 export interface TokenMeta {
+  verified?: boolean;
   symbol: string;
   name: string;
   logo: string | null;
@@ -141,6 +142,7 @@ export async function fetchTokenMeta(mints: string[], budgetMs = DEFAULT_BUDGET_
         for (const t of body) {
           if (!isRecord(t) || typeof t.id !== "string") continue;
           meta.set(t.id, {
+            verified: t.isVerified === true,
             symbol: typeof t.symbol === "string" ? t.symbol : "",
             name: typeof t.name === "string" ? t.name : "",
             logo: typeof t.icon === "string" && t.icon.startsWith("https://") ? t.icon : null,
