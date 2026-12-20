@@ -31,7 +31,7 @@ function Letter({ ch, mouseX }: { ch: string; mouseX: MotionValue<number> }) {
   const scale = useTransform(k, (v) => 1 + v * 0.06);
 
   return (
-    <motion.span variants={letter} className="inline-block">
+    <motion.span variants={letter} className="inline-block motion-reduce:transform-none! motion-reduce:opacity-100!">
       <motion.span
         ref={ref}
         style={{ y, scale }}
@@ -51,7 +51,7 @@ export function FooterWordmark() {
     <div aria-hidden className="select-none overflow-hidden">
       <motion.p
         variants={row}
-        initial={reduce ? false : "hidden"}
+        initial="hidden"
         whileInView="shown"
         viewport={{ once: true, amount: 0.3 }}
         onMouseMove={reduce ? undefined : (e) => mouseX.set(e.clientX)}
