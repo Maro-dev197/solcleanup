@@ -1,6 +1,7 @@
 "use client";
 
 import { rememberActivity } from "@/lib/portfolioSession";
+import { useNetworkFeeReview } from "@/components/scan/NetworkFeeReview";
 
 /**
  * Close flow state machine:
@@ -38,6 +39,7 @@ export function useClose() {
   const { connection } = useConnection();
   const adapter = useWallet();
   const { publicKey } = adapter;
+  const { confirmNetworkFee, feeDialog, extraFee, resetFee } = useNetworkFeeReview(publicKey?.toBase58());
   const { signTransaction, signAllTransactions, sendClose } = claimMethods(adapter.wallet?.adapter, adapter);
   const session = useRef(0);
   useEffect(() => () => { session.current++; }, [publicKey]);
@@ -49,11 +51,12 @@ export function useClose() {
   const execute = useCallback(
     async (plan: Plan) => {
       if (!publicKey) return;
+      resetFee();
       try {
         const start = session.current;
         const outcomes = await executePlan(
           connection,
-          { publicKey, signTransaction, signAllTransactions, sendClose },
+          { publicKey, signTransaction, signAllTransactions, sendClose, confirmNetworkFee },
           plan,
           (progress) => setState({ status: "executing", plan, progress }),
           () => start === session.current,
@@ -74,7 +77,7 @@ export function useClose() {
         });
       }
     },
-    [connection, publicKey, signTransaction, signAllTransactions, sendClose],
+    [connection, publicKey, signTransaction, signAllTransactions, sendClose, confirmNetworkFee, resetFee],
   );
 
   /**
@@ -121,5 +124,8 @@ export function useClose() {
     [connection, publicKey, execute],
   );
 
-  return { state, prepare, execute, reset };
+  const displayState = state.status === "executing" && extraFee
+    ? { ...state, plan: { ...state.plan, totals: { ...state.plan.totals, netLamports: state.plan.totals.netLamports - extraFee } } }
+    : state;
+  return { state: displayState, prepare, execute, reset, feeDialog };
 }
