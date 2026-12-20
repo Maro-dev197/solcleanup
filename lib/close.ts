@@ -48,7 +48,7 @@ import {
 } from "./config";
 import { mustPreserve, rewardFeeFor } from "./cleanup";
 import { fetchPrices } from "./market";
-import { BatchSigningError, signBatch, signReviewed } from "./walletBatch";
+import { BatchSigningError, signBatch, signReviewed, type ConfirmNetworkFee, type FeeQuote } from "./walletBatch";
 import { sendWalletClose, type CloseSender } from "./walletClose";
 import { computeIssue, sizeIssue, walletByteLimit } from "./walletBudget";
 import { decodeError, isUserRejection } from "./errors";
@@ -133,6 +133,7 @@ export interface ExecutionProgress {
 export interface SigningWallet {
   publicKey: PublicKey;
   sendClose?: CloseSender;
+  confirmNetworkFee?: ConfirmNetworkFee;
   signTransaction?: <T extends VersionedTransaction>(tx: T) => Promise<T>;
   signAllTransactions?: <T extends VersionedTransaction>(txs: T[]) => Promise<T[]>;
 }
@@ -659,6 +660,7 @@ export async function executePlan(
     if (i > 0) emit("preparing", position);
     let lastValidBlockHeight: number;
     let signed: VersionedTransaction;
+    const quote = closeFeeQuote(batch);
     try {
       if (!current()) break;
       if ((await preflightCheck(connection, owner, batch.accounts)).length) {
@@ -686,7 +688,10 @@ export async function executePlan(
       const tx = await prepareCloseForSigning(connection, owner, batch, block.blockhash);
       if (!current()) break;
       emit("signing", position);
-      signed = await signReviewed(wallet, tx);
+      signed = await signReviewed(wallet, tx, { connection, current, quotes: [quote] });
+      if (!current()) break;
+      if (quote.adjustedFee !== undefined && await connection.getBlockHeight("confirmed") > lastValidBlockHeight)
+        throw new BatchSigningError("Approval expired. Rescan before signing.");
       if (!current()) break;
     } catch (e) {
       // The user said no (or the wallet errored): stop here, keep what landed.
@@ -704,11 +709,12 @@ export async function executePlan(
       signature = sent.signature;
       if (sent.err) throw sent.err;
       closed += batch.accounts.length;
-      recovered += batch.rentLamports - batch.feeLamports;
+      recovered += batch.rentLamports - batch.feeLamports - (quote.adjustedFee ?? quote.fee);
       outcomes.push({
         index: batch.index,
         ok: true,
         signature,
+        ...adjustedCloseNet(quote),
         accounts: batch.accounts.length,
         rentLamports: batch.rentLamports,
         feeLamports: batch.feeLamports,
@@ -724,6 +730,14 @@ export async function executePlan(
   outcomes.sort((a, b) => a.index - b.index);
   emit("done", total);
   return outcomes;
+}
+
+function closeFeeQuote(batch: SimulatedBatch): FeeQuote {
+  return { fee: batch.networkFeeLamports, net: batch.rentLamports - batch.feeLamports - batch.networkFeeLamports };
+}
+
+function adjustedCloseNet(quote: FeeQuote) {
+  return quote.adjustedFee === undefined ? {} : { netLamports: quote.net + quote.fee - quote.adjustedFee };
 }
 
 async function prepareCloseForSigning(connection: Connection, owner: PublicKey, batch: SimulatedBatch, blockhash: string) {
@@ -765,7 +779,8 @@ async function executeAllAtOnce(
   const valid = async () => await connection.getBlockHeight("confirmed") <= lastValidBlockHeight && current();
   if (!await valid()) throw new BatchSigningError("Wallet changed or request expired. Rescan before signing.");
   emit("signing", 1);
-  const signed = await signBatch(wallet, prepared);
+  const quotes = plan.ready.map(closeFeeQuote);
+  const signed = await signBatch(wallet, prepared, { connection, current, quotes });
   for (const [i, batch] of plan.ready.entries()) {
     emit("sending", i + 1);
     let signature: string | null = null;
@@ -774,9 +789,10 @@ async function executeAllAtOnce(
       const sent = await sendAndConfirm(connection, signed[i]!.serialize(), lastValidBlockHeight, (sig) => { signature = sig; });
       if (sent.err) throw sent.err;
       closed += batch.accounts.length;
-      recovered += batch.rentLamports - batch.feeLamports;
+      recovered += batch.rentLamports - batch.feeLamports - (quotes[i]!.adjustedFee ?? quotes[i]!.fee);
       outcomes.push({
         index: batch.index, ok: true, signature: sent.signature,
+        ...adjustedCloseNet(quotes[i]!),
         accounts: batch.accounts.length, rentLamports: batch.rentLamports, feeLamports: batch.feeLamports,
       });
     } catch (e) {
