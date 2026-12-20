@@ -4,6 +4,7 @@ import { ComputeBudgetProgram, type Connection, Keypair, PublicKey, SystemProgra
 import { executePlan, makeBatches, type Plan, type SigningWallet } from "../lib/close";
 import { approveSelection, type Preview } from "../lib/discover/transaction";
 import { sampleScan } from "../app/claim-demo/sample";
+import { claimSigningMethods, WalletBlockedError } from "../lib/walletBatch";
 
 // All keys are ephemeral and all RPC methods are local stubs.
 function fixture(count = 15) {
@@ -29,12 +30,14 @@ function fixture(count = 15) {
       data: { parsed: { info: { owner: payer.publicKey.toBase58(), tokenAmount: { amount: "0" } } } },
     })) }),
     getFeeForMessage: async () => ({ value: 5000 }),
-    simulateTransaction: async () => {
+    simulateTransaction: async (_tx: unknown, options: {sigVerify: boolean}) => {
+      assert.equal(options.sigVerify, false);
       log.push("simulate");
       return { value: { err: null, accounts: [{ lamports: 101000 }] } };
     },
-    sendRawTransaction: async (raw: Uint8Array, options: { skipPreflight: boolean }) => {
+    sendRawTransaction: async (raw: Uint8Array, options: { skipPreflight: boolean; preflightCommitment: string }) => {
       assert.equal(options.skipPreflight, false);
+      assert.equal(options.preflightCommitment, "confirmed");
       const tx = VersionedTransaction.deserialize(raw);
       assert.ok(tx.signatures.every((sig) => sig.some(Boolean)));
       log.push("send");
@@ -64,6 +67,55 @@ function fixture(count = 15) {
     disconnect: () => { active = false; },
   };
 }
+
+test("Phantom handles a multi-item claim with one simulation and signature per transaction", async () => {
+  const f = fixture(3);
+  Object.assign(f.wallet, claimSigningMethods("Phantom", f.wallet));
+  await f.run();
+  assert.deepEqual(f.confirmed, [0, 1, 2]);
+  assert.deepEqual(f.log.filter(x => ["simulate", "single", "send"].includes(x)),
+    Array(3).fill(["simulate", "single", "send"]).flat());
+  assert.ok(!f.log.some(x => x.startsWith("group-")));
+});
+
+test("Phantom block after a confirmed item stops the selection without another request", async () => {
+  const f = fixture(3);
+  Object.assign(f.wallet, claimSigningMethods("Phantom", f.wallet));
+  const sign = f.wallet.signTransaction!;
+  let prompts = 0;
+  f.wallet.signTransaction = async tx => {
+    if (++prompts === 2) throw new Error("Request blocked");
+    return sign(tx);
+  };
+  await assert.rejects(f.run(), WalletBlockedError);
+  assert.equal(prompts, 2);
+  assert.deepEqual(f.confirmed, [0]);
+  assert.equal(f.log.filter(x => x === "send").length, 1);
+});
+
+test("a single wallet returning an invalid signature cannot submit", async () => {
+  const f = fixture(1);
+  f.wallet.signTransaction = async tx => { tx.signatures[0]!.fill(1); return tx; };
+  await assert.rejects(f.run(), /changed selection/);
+  assert.ok(!f.log.includes("send"));
+});
+
+test("reserve wallet space and compute before asking to sign a selection", async () => {
+  for (const mode of ["bytes", "units", "failed"]) {
+    const f = fixture(2);
+    if (mode === "bytes") {
+      const ix = f.previews[1]!.action.instructions[0]!;
+      f.previews[1]!.action.instructions.push({ ...ix, data: Buffer.alloc(840) });
+    } else {
+      f.connection.simulateTransaction = (async () => ({ value: {
+        err: mode === "failed" ? "InstructionError" : null, unitsConsumed: 9800, accounts: [{lamports: 101000}],
+      }})) as unknown as Connection["simulateTransaction"];
+    }
+    await assert.rejects(f.run(), mode === "bytes" ? /Too large for wallet checks/ :
+      mode === "units" ? /Insufficient compute/ : /Simulation failed/);
+    assert.ok(!f.log.includes("signing") && !f.log.includes("send"));
+  }
+});
 
 test("15 reviewed transactions use one wallet request, then confirm in order", async () => {
   const f = fixture();
@@ -121,7 +173,33 @@ test("expiry after one confirmation preserves the receipt and stops later sends"
   assert.equal(f.log.filter((e) => e === "send").length, 1);
 });
 
-test("multiple rent-only batches also use a single request", async () => {
+test("Phantom rent-only batches stop on a block or confirmation error and keep earlier receipts", async () => {
+  for (const mode of ["blocked", "failed", "success"]) {
+    const f = fixture();
+    Object.assign(f.wallet, claimSigningMethods("Phantom", f.wallet));
+    const ready = sampleScan.result.accounts.slice(0, 2).map((a, i) => ({
+      ...makeBatches([a], f.wallet.publicKey)[0]!, index: i, computeUnitLimit: 60000, priorityMicroLamports: 10000,
+      simulationError: null, networkFeeLamports: 5000, instructionCount: 4,
+    }));
+    const sign = f.wallet.signTransaction!;
+    let prompts = 0;
+    f.wallet.signTransaction = async tx => {
+      if (++prompts === 2 && mode === "blocked") throw new Error("Request blocked");
+      return sign(tx);
+    };
+    if (mode === "failed") f.connection.getSignatureStatuses = async () => ({
+      context: {slot: 1}, value: [{slot: 1, confirmations: 1, err: "InstructionError", confirmationStatus: "confirmed"}],
+    });
+    const results = await executePlan(f.connection, f.wallet, { ready } as Plan, () => {});
+    assert.equal(prompts, mode === "failed" ? 1 : 2);
+    assert.equal(results[0]?.signature, "mock-0");
+    assert.deepEqual(results.map(r => r.ok), [mode !== "failed", mode === "success"]);
+    assert.equal(f.log.filter(v => v === "send").length, mode === "success" ? 2 : 1);
+    assert.ok(!f.log.some(v => v.startsWith("group-")));
+  }
+});
+
+test("multiple rent-only batches also use a single request on other batch wallets", async () => {
   const f = fixture();
   const ready = sampleScan.result.accounts.slice(0, 2).map((a, i) => ({
     ...makeBatches([a], f.wallet.publicKey)[0]!, index: i, computeUnitLimit: 60000, priorityMicroLamports: 10000,
