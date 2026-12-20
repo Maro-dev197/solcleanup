@@ -5,8 +5,10 @@ import { executePlan, makeBatches, type Plan, type SigningWallet } from "../lib/
 import { approveSelection, type Preview } from "../lib/discover/transaction";
 import { creatorBalances, creatorClaim } from "../lib/discover/creators";
 import { applyRewardFees } from "../lib/discover/rewardFees";
+import { rewardJobs } from "../lib/discover/review";
+import { prepareReview } from "../lib/discover/prepareReview";
 import { sampleScan } from "../app/claim-demo/sample";
-import { claimMethods, claimSigningMethods, matchesReview, WalletBlockedError } from "../lib/walletBatch";
+import { claimMethods, claimSigningMethods, lighthouse, matchesReview, WalletBlockedError, WalletSubmissionUnknownError } from "../lib/walletBatch";
 import { CoinbaseWalletAdapter } from "@solana/wallet-adapter-coinbase";
 import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
 import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
@@ -32,6 +34,7 @@ function fixture(count = 15) {
   const connection = {
     getLatestBlockhash: async () => ({ blockhash: PublicKey.default.toBase58(), lastValidBlockHeight: 100 }),
     getBlockHeight: async () => height,
+    isBlockhashValid: async () => ({ context: { slot: 1 }, value: false }),
     getMultipleAccountsInfo: async () => [{ lamports: 100000 }],
     getMultipleParsedAccounts: async (keys: PublicKey[]) => ({ value: keys.map(() => ({
       data: { parsed: { info: { owner: payer.publicKey.toBase58(), tokenAmount: { amount: "0" } } } },
@@ -250,6 +253,8 @@ test("routes by connected account and v0 support, preserving Phantom and sign-on
   const send = "solana:signAndSendTransaction";
   const standard = (...features: string[]) => standardAdapter(wallet.publicKey, features);
   const native = claimMethods(standard(send), methods);
+  assert.equal(native.sendCreator, undefined);
+  assert.equal(claimMethods(standardAdapter(wallet.publicKey, [sign], "Solflare"), methods).sendCreator, undefined);
   assert.equal(native.signTransaction, undefined);
   assert.equal(native.signAllTransactions, undefined);
   assert.equal(native.sendClose, sendTransaction);
@@ -269,6 +274,7 @@ test("routes by connected account and v0 support, preserving Phantom and sign-on
   for (const adapter of [new PhantomWalletAdapter(), standardAdapter(wallet.publicKey, [sign, send], "Phantom")]) {
     const result = claimMethods(adapter, methods);
     assert.equal(result.sendClose, undefined);
+    assert.equal(result.sendCreator, undefined);
     assert.equal(result.signTransaction, wallet.signTransaction);
     assert.equal(result.signAllTransactions, undefined);
   }
@@ -468,7 +474,7 @@ test("four-account Phantom close preserves signed assertions and rejects changed
       assert.equal(results[0]?.accounts, 4);
       assert.equal(f.log.filter(v => v === "send").length, 1);
     } else {
-      await assert.rejects(run, /changed selection/, mode);
+      await assert.rejects(run, mode === "blockhash" ? /refreshed blockhash/ : /changed selection/, mode);
       assert.ok(!f.log.includes("send"), mode);
     }
     assert.equal(f.log.filter(v => v === "single").length, 1);
@@ -541,7 +547,7 @@ test("temporary accounts co-sign only after the wallet signs the reviewed batch"
 });
 
 test("wallet assertions stay signed and intact, other wallet edits stop the full batch", async () => {
-  for (const mode of ["assert", "memory", "transfer", "changed amount", "changed key"]) {
+  for (const mode of ["assert", "memory", "transfer", "unverified limit", "changed key"]) {
     const f = fixture(2);
     const program = new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
     const sign = f.wallet.signAllTransactions!;
@@ -554,7 +560,7 @@ test("wallet assertions stay signed and intact, other wallet edits stop the full
       message.compiledInstructions.push({
         programIdIndex, accountKeyIndexes: [0], data: Uint8Array.of(mode === "memory" ? 1 : 5, 0, 0, 0),
       });
-      if (mode === "changed amount") message.compiledInstructions[0]!.data[1] = 99;
+      if (mode === "unverified limit") message.compiledInstructions[0]!.data[1] = 99;
       if (mode === "changed key") message.staticAccountKeys[1] = SystemProgram.programId;
       return sign(txs);
     };
@@ -571,7 +577,7 @@ test("wallet assertions stay signed and intact, other wallet edits stop the full
       await f.run();
       assert.deepEqual(f.confirmed, [0, 1]);
     } else {
-      await assert.rejects(f.run(), /changed selection/);
+      await assert.rejects(f.run(), mode === "unverified limit" ? /compute limit/ : /changed selection/);
       assert.ok(!f.log.includes("send"));
     }
   }
@@ -633,6 +639,90 @@ test("Pump.fun creator claim quotes the budget up front and reviews only a verif
     assert.equal(reviews, Number(["approve", "cancel", "expired"].includes(mode)));
     assert.equal(f.log.filter(x => x === "send").length, Number(success), mode);
     assert.equal(f.log.filter(x => x === "single").length, 1);
+  }
+});
+
+test("Solflare creator SOL uses one guarded wallet send and verifies the actual net before success", async () => {
+  for (const mode of ["adapter", "standard", "stale", "simulation", "declined", "blocked", "uncertain",
+    "wrong fee", "missing guard", "short debit", "short credit", "failed"]) {
+    const f = fixture(1);
+    const owner = f.wallet.publicKey;
+    const rpc = f.connection;
+    const signature = "4".repeat(87);
+    let stale = false;
+    rpc.getLatestBlockhashAndContext = async () => ({ context: { slot: 10 }, value: await rpc.getLatestBlockhash() });
+    rpc.getMinimumBalanceForRentExemption = async () => 890880;
+    rpc.getMultipleAccountsInfo = async keys => keys.map((key, i) => i ? null : {
+      executable: false, owner: SystemProgram.programId, data: Buffer.alloc(0),
+      lamports: key.equals(owner) ? 1000000 : 890880 + (stale ? 0 : 713461),
+    });
+    let simulated: Uint8Array | undefined;
+    rpc.simulateTransaction = (async (tx: VersionedTransaction) => {
+      const guarded = tx.message.staticAccountKeys.some(k => k.toBase58() === lighthouse);
+      if (guarded) simulated = tx.serialize();
+      return { value: { err: guarded && mode === "simulation" ? "failed" : null, accounts: [{ lamports: 1683490 }] } };
+    }) as unknown as Connection["simulateTransaction"];
+    const items = (await creatorBalances(rpc, owner)).pumpCreator.items;
+    const [step] = await prepareReview(rpc, owner, rewardJobs(rpc, owner, "pumpCreator", items));
+    f.previews[0] = step!.preview;
+    stale = mode === "stale";
+    let landed: VersionedTransaction | undefined;
+    let options: unknown;
+    let submitted: Uint8Array | undefined;
+    const signAndSendTransaction = async (tx: VersionedTransaction, opts: unknown) => {
+      f.log.push("native");
+      options = opts;
+      submitted = tx.serialize();
+      if (mode === "declined") throw new Error("User rejected");
+      if (mode === "blocked") throw new Error("Request blocked");
+      if (mode === "uncertain") throw new Error("No response");
+      const m = tx.message;
+      if (m.version !== 0) throw new Error("Expected v0");
+      m.recentBlockhash = Keypair.generate().publicKey.toBase58();
+      m.compiledInstructions[1]!.data = ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 100000 }).data;
+      if (mode === "wrong fee") m.compiledInstructions.at(-1)!.data[4] = 0;
+      if (mode === "missing guard") m.compiledInstructions.splice(2, 1);
+      landed = tx;
+      return signature;
+    };
+    const adapter = new SolflareWalletAdapter();
+    Object.assign(adapter, { _wallet: { signAndSendTransaction } });
+    const standard = standardAdapter(owner, ["solana:signTransaction", "solana:signAndSendTransaction"], "Solflare");
+    Object.assign(f.wallet, claimMethods(mode === "standard" ? standard : adapter, {
+      ...f.wallet, sendTransaction: adapter.sendTransaction.bind(adapter),
+    }));
+    rpc.getTransaction = (async () => {
+      const message = landed!.message;
+      const preBalances = message.staticAccountKeys.map((k, i) => i === 0 ? 1000000 :
+        k.toBase58() === items[0]!.account ? 890880 + 713461 : 0);
+      const postBalances = preBalances.map((v, i) => i === 0 ? 1643490 - Number(mode === "short credit") :
+        v ? 890880 + Number(mode === "short debit") : 0);
+      return { slot: 11, transaction: { message, signatures: [signature] },
+        meta: { err: mode === "failed" ? "InstructionError" : null, fee: 45000, preBalances, postBalances } };
+    }) as Connection["getTransaction"];
+    const confirmations: unknown[][] = [];
+    const run = approveSelection(rpc, f.wallet, f.previews, { ...f.events, confirmed: (...args) => confirmations.push(args) });
+    const ok = mode === "adapter" || mode === "standard";
+    if (ok) await run;
+    else if (mode === "blocked") await assert.rejects(run, WalletBlockedError);
+    else if (mode === "declined") await assert.rejects(run, /User rejected/);
+    else if (mode === "stale" || mode === "simulation") await assert.rejects(run, /account changed|Simulation failed/);
+    else if (mode === "failed") await assert.rejects(run, /failed on-chain/);
+    else await assert.rejects(run, WalletSubmissionUnknownError);
+    assert.deepEqual(confirmations, ok ? [[0, signature, undefined, 643490]] : [], mode);
+    assert.equal(f.log.some(x => x === "single" || x.startsWith("group-") || x === "send"), false);
+    const requested = mode !== "stale" && mode !== "simulation";
+    assert.equal(f.log.filter(x => x === "native").length, Number(requested), mode);
+    if (!requested) continue;
+    assert.deepEqual(options, { skipPreflight: false, preflightCommitment: "confirmed", minContextSlot: 10 });
+    assert.deepEqual(submitted, simulated);
+    const { instructions } = TransactionMessage.decompile(VersionedTransaction.deserialize(submitted!).message);
+    const guard = instructions[2]!;
+    assert.equal(guard.programId.toBase58(), lighthouse);
+    assert.deepEqual(guard.keys.map(k => k.pubkey.toBase58()), [items[0]!.account]);
+    assert.deepEqual([...guard.data], [5, 0, 0, ...Buffer.from("f57a180000000000", "hex"), 4]);
+    assert.equal(instructions[3]!.data.toString("hex"), "1416567bc61cdb84");
+    assert.equal(instructions[4]!.data.readBigUInt64LE(4), 24971n);
   }
 });
 
@@ -707,6 +797,154 @@ test("the same verified network price change works on rent and stranded SOL, wit
     }
     assert.equal(accepted, 1);
     assert.equal(f.log.filter(x => x === "send").length, Number(mode !== "authority changed"));
+  }
+});
+
+test("a mixed wallet batch keeps the reviewed claim, reward, swap and recovery through a verified refresh", async () => {
+  for (const mode of ["valid", "stale hash", "expired quote", "recipient", "lookup", "over budget",
+    "duplicate limit", "fee declined", "lower reward", "wrong authority"]) {
+    const f = fixture(4);
+    const owner = f.wallet.publicKey;
+    const temp = Keypair.generate();
+    const hash = Keypair.generate().publicKey.toBase58();
+    const destination = Keypair.generate().publicKey;
+    const table = new AddressLookupTableAccount({ key: Keypair.generate().publicKey, state: {
+      deactivationSlot: 0xffffffffffffffffn, lastExtendedSlot: 0, lastExtendedSlotStartIndex: 0,
+      addresses: [destination, Keypair.generate().publicKey],
+    } });
+    // Put the reward first so a stale payout is detected before any send.
+    const [reward, rent, swap, recovery] = f.previews.map(p => p.action);
+    for (const [i, { action }] of f.previews.entries()) {
+      action.instructions = [SystemProgram.transfer({
+        fromPubkey: i === 2 ? temp.publicKey : owner, toPubkey: destination, lamports: 10 + i,
+      })];
+      action.minimumGain = 6000n;
+    }
+    reward!.rewardFees = [{ label: "Reward", amount: "10 lamports", lamports: 10n }];
+    rent!.closeCount = 1;
+    Object.assign(swap!, { signer: temp, tables: [table], expires: Date.now() + 30000, swapRentLamports: 100 });
+    recovery!.kind = "stranded";
+    let authorityChecks = 0;
+    recovery!.recheck = async () => {
+      if (++authorityChecks === 2 && mode === "wrong authority") throw new Error("Authority changed");
+    };
+    const sign = f.wallet.signAllTransactions!;
+    const approved: Uint8Array[] = [];
+    f.wallet.signAllTransactions = async txs => {
+      for (const [index, tx] of txs.entries()) {
+        const m = tx.message;
+        assert.equal(m.version, 0);
+        m.recentBlockhash = hash;
+        const [limit, price, transfer] = m.compiledInstructions;
+        limit!.data = ComputeBudgetProgram.setComputeUnitLimit({ units: 100000 }).data;
+        price!.data = ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1000 }).data;
+        if (index === 2 && mode === "lookup") m.addressTableLookups[0]!.writableIndexes[0] = 1;
+        if (index === 3 && mode === "recipient") transfer!.accountKeyIndexes[1] = 0;
+        if (index === 1) {
+          const guard = m.staticAccountKeys.push(new PublicKey(lighthouse)) - 1;
+          m.header.numReadonlyUnsignedAccounts++;
+          m.compiledInstructions.unshift({ programIdIndex: guard, accountKeyIndexes: [0], data: Uint8Array.of(5, 0, 0, 0) });
+        }
+        if (index === 3 && mode === "duplicate limit") m.compiledInstructions.push(limit!);
+        approved.push(m.serialize());
+      }
+      return sign(txs);
+    };
+    f.connection.isBlockhashValid = async key => ({ context: { slot: 2 }, value: key === hash && mode !== "stale hash" });
+    f.connection.getFeeForMessage = async m => ({ context: { slot: 2 }, value: m.recentBlockhash === hash ? 5100 : 5000 });
+    f.connection.simulateTransaction = (async (tx: VersionedTransaction, opts: { accounts?: unknown }) => {
+      assert.ok(tx.signatures.every(sig => sig.every(byte => byte === 0)));
+      const refreshed = tx.message.recentBlockhash === hash;
+      const short = refreshed && opts.accounts && mode === "lower reward";
+      return { value: { err: null, unitsConsumed: refreshed && mode === "over budget" ? 100001 : 5000,
+        accounts: [{ lamports: short ? 100899 : refreshed ? 100900 : 101000 }] } };
+    }) as Connection["simulateTransaction"];
+    let reviews = 0;
+    f.wallet.confirmNetworkFee = async changes => {
+      reviews++;
+      assert.deepEqual(changes, [0, 1, 2, 3].map(index => ({ index, before: 5000, after: 5100, net: 900 })));
+      if (mode === "expired quote") swap!.expires = Date.now() - 1;
+      return mode !== "fee declined";
+    };
+    const send = f.connection.sendRawTransaction;
+    f.connection.sendRawTransaction = async (raw, options) => {
+      const tx = VersionedTransaction.deserialize(new Uint8Array(raw));
+      assert.deepEqual(tx.message.serialize(), approved[f.confirmed.length]);
+      if (f.confirmed.length === 2) assert.equal(tx.signatures.length, 2);
+      return send(raw, options);
+    };
+    if (mode === "valid") {
+      await f.run();
+      assert.equal(reviews, 1);
+      assert.equal(authorityChecks, 2);
+      assert.deepEqual(f.confirmed, [0, 1, 2, 3]);
+    } else {
+      await assert.rejects(f.run(), /blockhash|expired|changed selection|compute limit|wasn’t approved|below the reviewed minimum|Authority changed/);
+      assert.deepEqual(f.confirmed, mode === "wrong authority" ? [0, 1, 2] : [], mode);
+    }
+    assert.equal(f.log.filter(x => x === "send").length, f.confirmed.length);
+    assert.equal(f.log.filter(x => x === "group-4").length, 1);
+    assert.ok(!f.log.includes("single"));
+  }
+});
+
+test("single wallet refresh verifies the signed blockhash after approval and accepts omitted zero pricing", async () => {
+  for (const mode of ["valid", "rpc down", "expired before send", "original expired", "excessive limit"]) {
+    const f = fixture(1);
+    const sign = f.wallet.signTransaction!;
+    const hash = Keypair.generate().publicKey.toBase58();
+    let checks = 0;
+    f.connection.isBlockhashValid = async key => {
+      if (mode === "rpc down") throw new Error("RPC unavailable");
+      checks++;
+      return { context: { slot: 3 }, value: key === hash && !(mode === "expired before send" && checks > 1) };
+    };
+    f.wallet.signTransaction = async tx => {
+      const m = tx.message;
+      m.recentBlockhash = hash;
+      m.compiledInstructions.splice(1, 1);
+      if (mode === "excessive limit") m.compiledInstructions[0]!.data =
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1400001 }).data;
+      if (mode === "original expired") f.expire();
+      return sign(tx);
+    };
+    if (mode === "valid") await f.run();
+    else await assert.rejects(f.run(), /blockhash|expired|changed selection/);
+    assert.equal(f.log.filter(x => x === "send").length, Number(mode === "valid"));
+    assert.equal(f.log.filter(x => x === "single").length, 1);
+  }
+});
+
+test("token reward credits must reach the reviewed owner after the wallet changes its compute limit", async () => {
+  for (const mode of ["valid", "short", "wrong owner"]) {
+    const f = fixture(1);
+    const owner = f.wallet.publicKey;
+    const mint = Keypair.generate().publicKey;
+    const address = Keypair.generate().publicKey;
+    const preview = f.previews[0]!;
+    preview.action.instructions = [ComputeBudgetProgram.setComputeUnitLimit({ units: 100000 })];
+    preview.action.credits = [{ address, mint, minimum: 100n }];
+    preview.action.rewardFees = [{ label: "Token", mint: mint.toBase58(), raw: 3n, amount: "3" }];
+    const sign = f.wallet.signTransaction!;
+    f.wallet.signTransaction = async tx => {
+      tx.message.compiledInstructions[0]!.data = ComputeBudgetProgram.setComputeUnitLimit({ units: 200000 }).data;
+      return sign(tx);
+    };
+    let checked = false;
+    f.connection.simulateTransaction = (async (tx: VersionedTransaction, opts: { accounts?: unknown }) => {
+      assert.ok(tx.signatures.every(sig => sig.every(byte => byte === 0)));
+      const changed = Buffer.from(tx.message.compiledInstructions[0]!.data).readUInt32LE(1) === 200000;
+      if (changed && opts.accounts) checked = true;
+      const data = Buffer.alloc(165);
+      data.set(mint.toBytes());
+      data.set((changed && mode === "wrong owner" ? address : owner).toBytes(), 32);
+      data.writeBigUInt64LE(changed && mode === "short" ? 99n : 100n, 64);
+      return { value: { err: null, unitsConsumed: 3000, accounts: [{ lamports: 101000 }, { data: [data.toString("base64")] }] } };
+    }) as unknown as Connection["simulateTransaction"];
+    if (mode === "valid") await f.run();
+    else await assert.rejects(f.run(), /reward decreased|does not belong/);
+    assert.ok(checked);
+    assert.equal(f.log.filter(x => x === "send").length, Number(mode === "valid"));
   }
 });
 
