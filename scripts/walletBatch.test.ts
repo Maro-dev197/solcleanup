@@ -4,7 +4,12 @@ import { AddressLookupTableAccount, ComputeBudgetProgram, type Connection, Keypa
 import { executePlan, makeBatches, type Plan, type SigningWallet } from "../lib/close";
 import { approveSelection, type Preview } from "../lib/discover/transaction";
 import { sampleScan } from "../app/claim-demo/sample";
-import { claimSigningMethods, matchesReview, WalletBlockedError } from "../lib/walletBatch";
+import { claimMethods, claimSigningMethods, matchesReview, WalletBlockedError } from "../lib/walletBatch";
+import { CoinbaseWalletAdapter } from "@solana/wallet-adapter-coinbase";
+import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
+import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
+import type { Adapter } from "@solana/wallet-adapter-base";
+import { accumulatorAddress, PUMP_PROGRAMS } from "../lib/pump";
 
 // All keys are ephemeral and all RPC methods are local stubs.
 function fixture(count = 15) {
@@ -223,6 +228,202 @@ function phantomLayout(message: MessageV0) {
     });
   }
 }
+
+function standardAdapter(publicKey: PublicKey, features: string[], name = "Example Wallet") {
+  const versions = { supportedTransactionVersions: [0] };
+  return {
+    standard: true, name, publicKey,
+    wallet: {
+      accounts: [{ address: publicKey.toBase58(), chains: ["solana:mainnet"], features }],
+      features: { "solana:signTransaction": versions, "solana:signAndSendTransaction": { ...versions } },
+    },
+  } as unknown as Adapter;
+}
+
+test("routes by connected account and v0 support, preserving Phantom and sign-only methods", () => {
+  const { wallet } = fixture();
+  const sendTransaction = async () => "mock";
+  const methods = { ...wallet, sendTransaction };
+  const sign = "solana:signTransaction";
+  const send = "solana:signAndSendTransaction";
+  const standard = (...features: string[]) => standardAdapter(wallet.publicKey, features);
+  const native = claimMethods(standard(send), methods);
+  assert.equal(native.signTransaction, undefined);
+  assert.equal(native.signAllTransactions, undefined);
+  assert.equal(native.sendClose, sendTransaction);
+  assert.equal(claimMethods(standard(sign), methods).sendClose, undefined);
+  assert.equal(claimMethods(standard(sign), methods).signTransaction, wallet.signTransaction);
+  assert.equal(claimMethods(standard(), methods).signTransaction, undefined);
+  assert.equal(claimMethods(standard(), methods).sendClose, undefined);
+  const different = standard(sign, send);
+  Object.assign(different, { publicKey: Keypair.generate().publicKey });
+  assert.equal(claimMethods(different, methods).sendClose, undefined);
+  const legacy = standard(sign, send);
+  if ("wallet" in legacy && send in legacy.wallet.features) {
+    Object.assign(legacy.wallet.features[send], { supportedTransactionVersions: ["legacy"] });
+  }
+  assert.equal(claimMethods(legacy, methods).sendClose, undefined);
+  assert.equal(claimMethods(legacy, methods).signTransaction, wallet.signTransaction);
+  for (const adapter of [new PhantomWalletAdapter(), standardAdapter(wallet.publicKey, [sign, send], "Phantom")]) {
+    const result = claimMethods(adapter, methods);
+    assert.equal(result.sendClose, undefined);
+    assert.equal(result.signTransaction, wallet.signTransaction);
+    assert.equal(result.signAllTransactions, undefined);
+  }
+});
+
+test("wallet key reordering alone preserves the selection, but changing instructions or permissions still stops it", () => {
+  const payerKey = Keypair.generate().publicKey;
+  const instructions = [1, 2].map(lamports => SystemProgram.transfer({
+    fromPubkey: payerKey, toPubkey: Keypair.generate().publicKey, lamports,
+  }));
+  const m = new TransactionMessage({ payerKey, recentBlockhash: PublicKey.default.toBase58(), instructions }).compileToV0Message();
+  const original = Buffer.from(m.serialize());
+  const tx = new VersionedTransaction(m);
+  [m.staticAccountKeys[1], m.staticAccountKeys[2]] = [m.staticAccountKeys[2]!, m.staticAccountKeys[1]!];
+  assert.equal(matchesReview(original, tx), false);
+  m.compiledInstructions[0]!.accountKeyIndexes[1] = 2;
+  m.compiledInstructions[1]!.accountKeyIndexes[1] = 1;
+  assert.ok(matchesReview(original, tx));
+  m.header.numReadonlyUnsignedAccounts++;
+  assert.ok(!matchesReview(original, tx));
+  m.header.numReadonlyUnsignedAccounts--;
+  m.compiledInstructions[0]!.data[4] = 3;
+  assert.ok(!matchesReview(original, tx));
+});
+
+test("send-only wallets never broadcast a burn or mixed selection via the rent route", async () => {
+  const f = fixture();
+  const send = async () => { f.log.push("unexpected"); return "mock"; };
+  const methods = claimMethods(standardAdapter(f.wallet.publicKey, ["solana:signAndSendTransaction"]),
+    { ...f.wallet, sendTransaction: send });
+  const wallet = { publicKey: f.wallet.publicKey, ...methods };
+  const ready = [0, 7].map((index, i) => ({
+    ...makeBatches([sampleScan.result.accounts[index]!], wallet.publicKey)[0]!, index: i, computeUnitLimit: 60000,
+    priorityMicroLamports: 10000, simulationError: null, networkFeeLamports: 5000, instructionCount: 4,
+  }));
+  await assert.rejects(executePlan(f.connection, wallet, { ready } as Plan, () => {}), /v0 transactions/);
+  await assert.rejects(approveSelection(f.connection, wallet, [f.previews[0]!], f.events), /supports signing/);
+  assert.ok(!f.log.includes("unexpected"));
+});
+
+test("seven-account closes use one request and verify the receipt across supported broadcast adapters", async () => {
+  for (const scenario of ["valid", "coinbase", "standard", "send-only", "declined", "blocked", "timeout", "wrong-id", "old",
+    "fee", "recipient", "owner", "missing-close", "shortfall", "failed", "simulation"]) {
+    const mode = ["coinbase", "standard", "send-only"].includes(scenario) ? "valid" : scenario;
+    const f = fixture();
+    const owner = f.wallet.publicKey;
+    const accounts = sampleScan.result.accounts.slice(0, 7).map(a => a.kind === "pump"
+      ? { ...a, address: accumulatorAddress(owner, a.programId).toBase58(), pump: { ...a.pump!, cashbackLamports: undefined } }
+      : a);
+    const ready = makeBatches(accounts, owner).map(batch => ({
+      ...batch, computeUnitLimit: 90000, priorityMicroLamports: 10000,
+      simulationError: null, networkFeeLamports: 5900, instructionCount: 10,
+    }));
+    assert.equal(ready.length, 1);
+    const batch = ready[0]!;
+    const signature = "3".repeat(87);
+    const net = batch.rentLamports - batch.feeLamports - 11000;
+    f.connection.getLatestBlockhashAndContext = async () => ({ context: { slot: 20 }, value: await f.connection.getLatestBlockhash() });
+    f.connection.getMultipleAccountsInfo = async () => PUMP_PROGRAMS.map((program, i) => {
+      const data = Buffer.alloc(128);
+      data.set([86, 255, 112, 14, 102, 53, 154, 250]);
+      data.set(owner.toBytes(), 8);
+      return { data, executable: false, owner: new PublicKey(program.id), lamports: accounts[i + 5]!.lamports };
+    });
+    f.connection.getMinimumBalanceForRentExemption = async () => accounts[5]!.lamports;
+    if (mode === "simulation") f.connection.simulateTransaction = async () => ({
+      context: { slot: 20 }, value: { err: "AccountNotFound", logs: [] },
+    });
+    let landed: VersionedTransaction | undefined;
+    let options: unknown;
+    const send = async (tx: VersionedTransaction, _connection: Connection, opts: unknown) => {
+      f.log.push("native");
+      options = opts;
+      if (mode === "declined") throw new Error("User rejected");
+      if (mode === "blocked") throw new Error("Request blocked");
+      if (mode === "timeout") throw new Error("No response");
+      const m = tx.message;
+      if (m.version !== 0) throw new Error("Expected v0");
+      const transfer = m.compiledInstructions.at(-1)!;
+      phantomLayout(m);
+      // Wallet adjusts priority pricing and includes its own safety checks.
+      m.compiledInstructions[1]!.data[1] = 22;
+      if (mode === "fee") transfer.data[4] = transfer.data[4]! ^ 1;
+      if (mode === "recipient") m.staticAccountKeys[transfer.accountKeyIndexes[1]!] = Keypair.generate().publicKey;
+      if (mode === "owner") m.staticAccountKeys[0] = Keypair.generate().publicKey;
+      landed = tx;
+      return signature;
+    };
+    const adapter = scenario === "coinbase" ? new CoinbaseWalletAdapter() :
+      scenario === "standard" ? standardAdapter(owner, ["solana:signAndSendTransaction", "solana:signTransaction"], "Backpack") :
+      scenario === "send-only" ? standardAdapter(owner, ["solana:signAndSendTransaction"]) : new SolflareWalletAdapter();
+    Object.assign(f.wallet, claimMethods(adapter, { ...f.wallet, sendTransaction: send }));
+    let reads = 0;
+    f.connection.getTransaction = (async () => {
+      if (++reads === 1 && mode === "valid") return null;
+      const message = landed!.message;
+      const preBalances = message.staticAccountKeys.map((key, i) => i === 0 ? 1000000 :
+        accounts.find(a => a.address === key.toBase58())?.lamports ?? 0);
+      const postBalances = preBalances.map((_, i) => i === 0 ? 1000000 + net : 0);
+      if (mode === "shortfall") postBalances[0] = 1000000 + net - 1;
+      if (mode === "missing-close") postBalances[preBalances.findIndex((v, i) => i > 0 && v > 0)] = 1;
+      return {
+        slot: mode === "old" ? 19 : 21, transaction: { message, signatures: [mode === "wrong-id" ? "other" : signature] },
+        meta: { err: mode === "failed" ? "InstructionError" : null, fee: 11000, preBalances, postBalances },
+      };
+    }) as Connection["getTransaction"];
+    const run = executePlan(f.connection, f.wallet, { ready } as Plan, () => {});
+    if (mode === "declined") await assert.rejects(run, /User rejected/);
+    else if (mode === "blocked") await assert.rejects(run, WalletBlockedError);
+    else if (mode === "simulation") await assert.rejects(run, /simulation/);
+    else {
+      const [result] = await run;
+      assert.equal(result?.ok, mode === "valid", scenario);
+      if (result?.ok) {
+        assert.equal(result.netLamports, net);
+        assert.equal(result.accounts, 7);
+        assert.equal(result.signature, signature);
+        assert.equal(reads, 2);
+      } else if (mode !== "failed") assert.ok(result?.unverified);
+    }
+    assert.deepEqual(f.log, mode === "simulation" ? [] : ["simulate", "native"]);
+    if (mode !== "simulation") assert.deepEqual(options, { skipPreflight: false, preflightCommitment: "confirmed", minContextSlot: 20 });
+  }
+});
+
+test("a send-only wallet keeps the first confirmed receipt and stops after a later refusal or uncertain response", async () => {
+  for (const mode of ["rejected", "unknown"]) {
+    const f = fixture();
+    const publicKey = f.wallet.publicKey;
+    const ready = sampleScan.result.accounts.slice(0, 3).map((a, i) => ({
+      ...makeBatches([a], publicKey)[0]!, index: i, computeUnitLimit: 60000, priorityMicroLamports: 10000,
+      simulationError: null, networkFeeLamports: 5600, instructionCount: 4,
+    }));
+    f.connection.getLatestBlockhashAndContext = async () => ({ context: { slot: 20 }, value: await f.connection.getLatestBlockhash() });
+    const id = "4".repeat(87);
+    let calls = 0;
+    const methods = claimMethods(standardAdapter(publicKey, ["solana:signAndSendTransaction"]), {
+      sendTransaction: async tx => {
+        if (++calls > 1) throw new Error(mode === "rejected" ? "User rejected" : "Timeout");
+        const batch = ready[0]!;
+        const preBalances = tx.message.staticAccountKeys.map(k => k.toBase58() === batch.accounts[0]!.address ? batch.rentLamports : 0);
+        const postBalances = preBalances.map(() => 0);
+        postBalances[0] = batch.rentLamports - batch.feeLamports - 5600;
+        f.connection.getTransaction = (async () => ({
+          slot: 21, transaction: { message: tx.message, signatures: [id] }, meta: { preBalances, postBalances, err: null, fee: 5600 },
+        })) as Connection["getTransaction"];
+        return id;
+      },
+    });
+    const outcomes = await executePlan(f.connection, { publicKey, ...methods }, { ready } as Plan, () => {});
+    assert.equal(calls, 2);
+    assert.deepEqual(outcomes.map(o => o.ok), [true, false, false]);
+    assert.equal(outcomes[0]?.signature, id);
+    assert.equal(!outcomes[1]?.ok && !!outcomes[1]?.unverified, mode === "unknown");
+    assert.deepEqual(f.log, ["simulate", "simulate"]);
+  }
+});
 
 test("four-account Phantom close preserves signed assertions and rejects changed recipients, privileges and instructions", async () => {
   for (const mode of ["valid", "recipient", "privilege", "duplicate", "signer", "amount", "program", "blockhash", "extra"]) {
