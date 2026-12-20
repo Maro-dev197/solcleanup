@@ -3,7 +3,8 @@ import {
   type TransactionInstruction, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import { sendAndConfirm, type SigningWallet } from "../close";
-import { matchesReview, signBatch } from "../walletBatch";
+import { signBatch, signReviewed } from "../walletBatch";
+import { computeIssue, explicitLimit, sizeIssue, V0_PACKET_BYTES } from "../walletBudget";
 import { type Balance, units } from "./balances";
 
 export const sol = (amount: number | bigint) => units(BigInt(amount), 9) + " SOL";
@@ -23,6 +24,8 @@ export interface Action {
   swapRentLamports?: number;
   recheck: () => Promise<void>;
   rentFee?: number;
+  // Number of rent sources touched by a close operation, including NFT metadata.
+  closeCount?: number;
   rewardFees?: Balance[];
   minimumGain?: bigint;
   requirePositiveNet?: boolean;
@@ -49,7 +52,12 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
   const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: blockhash, instructions: action.instructions })
     .compileToV0Message(action.tables);
   const tx = new VersionedTransaction(msg);
-  requireCheck(tx.serialize().length <= 1232, "This route is too large. Request a different quote.");
+  if (discovery) {
+    requireCheck(tx.serialize().length <= V0_PACKET_BYTES, "This route is too large.");
+  } else {
+    const issue = sizeIssue(tx, action.closeCount);
+    if (issue) throw new ReviewError(issue + " Leave this operation unselected or request a fresh route.");
+  }
   const [cost, simulation] = await Promise.all([
     discovery ? undefined : connection.getFeeForMessage(msg, "confirmed"),
     connection.simulateTransaction(tx, {
@@ -61,6 +69,11 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
   const after = simulation.value.accounts;
   requireCheck(!simulation.value.err && after?.[0],
     "Simulation failed. Check available SOL for fees and account deposits, then scan again.");
+  const limit = explicitLimit(action.instructions);
+  if (!discovery && limit !== undefined) {
+    const issue = computeIssue(limit, simulation.value.unitsConsumed, action.closeCount);
+    if (issue) throw new ReviewError(issue);
+  }
   const change = after[0].lamports - balance;
   requireCheck(Number.isSafeInteger(change));
   if (action.minimumGain !== undefined) {
@@ -117,15 +130,10 @@ export async function approve(connection: Connection, wallet: SigningWallet, pre
   requireCheck(wallet.signTransaction || wallet.signAllTransactions, "Choose a wallet that supports signing transactions.");
   await action.recheck();
   const { tx, lastValidBlockHeight } = await checkedTransaction(connection, wallet.publicKey, preview);
-  const original = Buffer.from(tx.message.serialize());
   requireCheck(current() && (!action.expires || Date.now() < action.expires), "Wallet changed or quote expired. Review again.");
   onPhase?.("signing");
-  const signed = wallet.signTransaction ? await wallet.signTransaction(tx) : (await wallet.signAllTransactions!([tx]))[0];
+  const signed = await signReviewed(wallet, tx);
   requireCheck(current(), "Wallet changed. Nothing was submitted.");
-  requireCheck(signed && signed.signatures[0]?.some((byte) => byte !== 0),
-    "Your wallet returned no signature. Nothing was submitted.");
-  requireCheck(matchesReview(original, signed),
-    "The signed transaction differs from the review. Nothing was submitted.");
   requireCheck(!action.expires || Date.now() < action.expires, "Quote expired before submission. Review again.");
   // The fee transfer has a fixed amount. Recheck the source and the wallet's
   // net reward delta after approval in case the payout changed meanwhile.
