@@ -6,9 +6,10 @@
  * landing page, the section in view). Phones (below md) get an app-style
  * tab bar at the bottom (MobileTabBar); md to xl keep a menu button.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
+import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowUpRight, Menu, X } from "lucide-react";
 import { Logo } from "@/components/ui/Logo";
@@ -33,7 +34,6 @@ const PAGES: GooeyNavItem[] = [
   { label: "Scan", href: "/check" },
   { label: "How it works", href: "/how-it-works" },
   { label: "Rewards", href: "/rewards" },
-  { label: "FAQ", href: "/faq" },
   { label: "Docs", href: "/docs" },
 ];
 
@@ -89,18 +89,14 @@ export function Nav() {
   const { publicKey } = useWallet();
   const isAdmin = useIsAdmin();
   const pages = useMemo(() => pagesFor(!!publicKey, isAdmin), [publicKey, isAdmin]);
-  const [active, setActive] = useState(() => pageIndex(pages, pathname));
-  /** The page a click is taking us to, until the route actually changes. */
   const [pending, setPending] = useState<string | null>(null);
-  const pendingTimer = useRef<number | null>(null);
-
-  // The pill always ends up on the page that is really showing: when the route
-  // changes, or when a navigation never lands (slow load, interrupted click).
+  const active = pageIndex(pages, pending ?? pathname);
+  useEffect(() => { setPending(null); }, [pathname]);
   useEffect(() => {
-    setActive(pageIndex(pages, pathname));
-    setPending(null);
-    if (pendingTimer.current) window.clearTimeout(pendingTimer.current);
-  }, [pages, pathname]);
+    if (!pending) return;
+    const timeout = window.setTimeout(() => setPending(null), 8000);
+    return () => window.clearTimeout(timeout);
+  }, [pending]);
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 40);
@@ -109,36 +105,23 @@ export function Nav() {
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
-  const router = useRouter();
   const theme = useTheme();
-  const onChange = useCallback((index: number) => setActive(index), []);
+  const onChange = useCallback((index: number) => {
+    const href = pages[index]?.href;
+    if (href && href !== pathname) setPending(href);
+  }, [pages, pathname]);
 
-  // Load every page in the background so tab clicks switch instantly.
+  // Next disables prefetch in development. Compile the public tab routes together
+  // once on localhost, so the first click doesn't have to start a webpack build.
   useEffect(() => {
-    for (const p of pages) if (p.href?.startsWith("/")) router.prefetch(p.href);
-  }, [pages, router]);
-
-  // GooeyNav renders plain <a> tags; route same-origin clicks client-side so the
-  // wallet connection and page state survive (modifier clicks still open tabs).
-  const onNavClick = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      const a = (e.target as HTMLElement).closest("a");
-      if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-      const href = a.getAttribute("href");
-      if (!href || !href.startsWith("/")) return;
-      e.preventDefault();
-      if (href === pathname) return;
-      setPending(href);
-      router.push(href);
-      // Safety net: if the page hasn't arrived after 8s, put the pill back.
-      if (pendingTimer.current) window.clearTimeout(pendingTimer.current);
-      pendingTimer.current = window.setTimeout(() => {
-        setPending(null);
-        setActive(pageIndex(pages, window.location.pathname));
-      }, 8000);
-    },
-    [router, pathname, pages],
-  );
+    if (process.env.NODE_ENV !== "development" || !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return;
+    const timer = window.setTimeout(() => {
+      for (const { href } of PAGES) {
+        if (href && href !== location.pathname) void fetch(href, { method: "HEAD", priority: "low" }).catch(() => {});
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   return (
     <>
@@ -170,10 +153,7 @@ export function Nav() {
           <Logo />
         </div>
 
-        <div
-          className="hidden min-w-0 flex-1 justify-center xl:flex"
-          onClickCapture={onNavClick}
-        >
+        <div className="hidden min-w-0 flex-1 justify-center xl:flex">
           <GooeyNav
             ariaLabel="Main"
             key={pages.length}
@@ -237,15 +217,16 @@ export function Nav() {
                 const external = l.href?.startsWith("http");
                 return (
                   <li key={l.label}>
-                    <a
-                      href={l.href}
+                    <Link
+                      href={l.href!}
+                      prefetch={!external}
                       {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
                       onClick={() => setOpen(false)}
                       className="flex h-12 items-center gap-2 text-16 text-mid hover:text-hi"
                     >
                       {l.label}
                       {external && <ArrowUpRight size={16} strokeWidth={1.5} aria-hidden />}
-                    </a>
+                    </Link>
                   </li>
                 );
               })}
