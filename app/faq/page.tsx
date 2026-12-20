@@ -7,9 +7,9 @@ import { Faq } from "@/components/landing/Faq";
 import { ClosingCta } from "@/components/landing/ClosingCta";
 
 export const metadata: Metadata = pageMetadata({
-  title: "Solana rent reclaim questions, answered",
+  title: "Solana rewards, rent and swaps FAQ",
   description:
-    "How much SOL an empty token account holds, how the fee is charged, what happens if a transaction fails and which wallets work. Plain answers on reclaiming rent.",
+    "Answers about Raydium and Meteora rewards, stranded SOL, recovering rent, swap limits and approving several SolCleanup transactions together.",
   path: "/faq",
 });
 
