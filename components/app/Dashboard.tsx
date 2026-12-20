@@ -669,7 +669,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
           if (refresh) rescan();
         }}
       />}
-      <CloseFlow
+      {close.feeDialog ?? <CloseFlow
         state={close.state}
         owner={owner}
         solPriceUsd={result?.solPriceUsd ?? null}
@@ -682,7 +682,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             return next;
           })
         }
-      />
+      />}
     </div>
   );
 }
