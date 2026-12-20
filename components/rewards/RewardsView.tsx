@@ -5,6 +5,7 @@
  * link. Users can pick their own code (signed with their wallet). Earnings
  * arrive on-chain inside each referred claim, so there is nothing to withdraw.
  */
+import Link from "next/link";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, Coins, Copy, Link2, Loader2, Pencil, Shuffle, X, type LucideIcon } from "lucide-react";
@@ -176,9 +177,10 @@ export function RewardsView() {
       <div className={`${card} flex flex-col gap-6 p-6 sm:flex-row sm:items-center sm:justify-between sm:p-8`}>
         <div className="max-w-[560px]">
           <h1 id="rewards-title" className="heading text-32 font-medium text-hi">
-            Rewards dashboard
+            Referral rewards
           </h1>
           <p className="mt-2 text-16 text-mid">Share your referral link, track what you&apos;ve earned and how many claims you&apos;ve brought in.</p>
+          <Link href="/check" className="mt-3 inline-block text-14 text-accent-ink hover:underline">Find other wallet rewards →</Link>
         </div>
         {wallet ? (
           <div className="shrink-0 rounded-2xl border border-line bg-base px-4 py-3">
