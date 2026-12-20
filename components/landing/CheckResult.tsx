@@ -8,14 +8,25 @@
 import { motion, useReducedMotion } from "framer-motion";
 import { Check, Link2, ShieldCheck } from "lucide-react";
 import type { ReactNode } from "react";
+import type { Results } from "@/lib/discover";
+import { rewardTotals } from "@/lib/discover/totals";
+import { rewardRows } from "@/lib/discover/selection";
 import type { CheckSummary } from "@/lib/checkSummary";
-import { VALUE_THRESHOLD_USD } from "@/lib/config";
-import { formatSol, formatUsd, plural, shortAddress } from "@/lib/format";
+import { FEE_PERCENT_LABEL, VALUE_THRESHOLD_USD } from "@/lib/config";
+import { formatUsd, plural, shortAddress } from "@/lib/format";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { LinkButton } from "@/components/ui/Button";
+import { StrandedSummary } from "@/components/scan/Stranded";
+import type { ScanEstimate } from "@/lib/discover/scanEstimate";
+import { sol } from "@/lib/discover/transaction";
 import { ConnectButton } from "@/components/ui/ConnectButton";
 
 const ease = [0.16, 1, 0.3, 1] as const;
+
+function formatEstimate(value: number) {
+  if (value > 0 && value < 0.000000001) return "<0.000000001";
+  return value.toLocaleString("en-US", { minimumFractionDigits: 4, maximumFractionDigits: value < 0.0001 ? 9 : 4 });
+}
 
 const SEGMENTS = [
   { key: "empty", label: "Ready to claim", short: "To claim", dot: "bg-accent" },
@@ -45,18 +56,28 @@ function Tile({ dot, label, short, value, hint, delay, reduce }: { dot: string; 
 export function CheckResult({
   result,
   isOwnWallet,
+  estimate,
+  rewards,
   copied,
   onCopy,
 }: {
   /** Aggregates only: never token names, mints or balances. */
   result: CheckSummary;
   isOwnWallet: boolean;
+  estimate?: ScanEstimate;
+  rewards?: Results;
   copied: boolean;
   onCopy: () => void;
 }) {
   const reduce = !!useReducedMotion();
   const t = result.totals;
+  const stranded = estimate?.stranded;
+  const value = estimate?.solValue ?? t.netLamports / 1e9;
+  const positive = value > 0;
   const has = t.closable > 0;
+  const { amounts, partial } = rewardTotals(rewards ?? {});
+  const paused = Object.values(rewards ?? {}).some((result) => result?.items.some((item) => item.feeUnavailable));
+  const canClaim = has || !!stranded?.items.length || rewardRows(rewards ?? {}).length > 0 || !!rewards?.stake?.items.length;
   const counts = { empty: t.empty, dust: t.dust, protected: t.protected };
   const total = Math.max(1, t.empty + t.dust + t.protected);
 
@@ -83,19 +104,25 @@ export function CheckResult({
           </span>
         </div>
 
-        {/* Hero amount */}
-        <p className="mt-8 text-14 text-mid">{has ? "You'd receive" : "Nothing to claim right now"}</p>
-        <p className={`mt-2 flex items-baseline gap-2 font-mono text-48 leading-none tracking-tight ${has ? "text-accent-ink" : "text-meta"}`}>
-          <AnimatedNumber value={t.netLamports} format={(n) => formatSol(n)} duration={1.1} />
-          <span className={`text-20 ${has ? "text-accent-dim" : "text-meta"}`}>SOL</span>
+        <div className="mt-8 flex flex-wrap items-center gap-2 text-14 text-mid">
+          <p>{estimate ? "Estimated total" : "Estimated rent refund"}</p>
+          {estimate?.partial && <span className="rounded-full border border-line bg-base px-2 py-0.5 text-12 text-warn">Partial estimate</span>}
+        </div>
+        <p className={`mt-2 flex flex-wrap items-baseline gap-2 font-mono text-32 leading-none tracking-tight sm:text-48 ${positive ? "text-accent-ink" : "text-meta"}`}>
+          <AnimatedNumber value={value} format={formatEstimate} duration={0.85} className="min-w-0 [overflow-wrap:anywhere]" />
+          <span className={`text-20 ${positive ? "text-accent-dim" : "text-meta"}`}>SOL</span>
         </p>
         <p className="mt-3 text-14 text-meta tnum">
-          {has
-            ? `${result.solPriceUsd !== null ? `≈ ${formatUsd((t.netLamports / 1e9) * result.solPriceUsd)} · ` : ""}from ${plural(t.closable, "empty account")}`
-            : t.accounts > 0
-              ? "Every account either holds a balance or is protected."
-              : "This wallet has no token accounts."}
+          {estimate?.usdValue != null && <span className="text-mid">≈ {formatUsd(estimate.usdValue)} · </span>}
+          {estimate?.tokenEquivalent ? "SOL equivalent · Rewards stay in their original tokens" : "Before network fees"}
         </p>
+        {estimate?.tokenEquivalent && <p className="mt-1 text-12 text-meta">Before network fees and any new account deposits.</p>}
+        {!!estimate?.excluded.length && (
+          <p className="mt-2 text-12 text-warn [overflow-wrap:anywhere]">
+            Excluded from the total because prices are unavailable · {estimate.excluded.join(" · ")}
+          </p>
+        )}
+        {estimate && !canClaim && !estimate.partial && <p className="mt-2 text-14 text-mid">No recoverable balances found.</p>}
 
         {t.accounts > 0 && (
           <>
@@ -122,6 +149,34 @@ export function CheckResult({
             </div>
           </>
         )}
+        {has && (
+          <div className="mt-5 flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-4">
+            <p className="text-14 text-mid">Rent after fees · {plural(t.closable, "empty account")}</p>
+            <span className="font-mono text-16 font-medium text-accent-ink">{sol(t.netLamports)}</span>
+          </div>
+        )}
+        {rewards && (
+          <div className="mt-5 border-t border-line pt-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <p className="text-14 text-mid">Unclaimed rewards{amounts.length > 0 && " before the " + FEE_PERCENT_LABEL + " fee"}</p>
+              <div className="min-w-0 text-right font-mono text-16 font-medium text-accent-ink [overflow-wrap:anywhere]">
+                {amounts.length ? amounts.map((amount) => <p key={amount}>{amount}</p>) :
+                  <span className="font-sans text-14 text-mid">{partial ? "Incomplete" : "None found"}</span>}
+              </div>
+            </div>
+            {partial && <p className="mt-1 text-12 text-warn">{paused
+              ? "Claims with unavailable SolCleanup receiving accounts are paused and excluded from the total."
+              : "Some rewards couldn’t be verified."}</p>}
+
+          </div>
+        )}
+        {estimate && estimate.stakeLamports > 0n && (
+          <div className="mt-4 flex flex-wrap items-baseline justify-between gap-2 border-t border-line pt-4">
+            <p className="text-14 text-mid">Inactive stake · includes principal</p>
+            <span className="font-mono text-16 font-medium text-accent-ink">{sol(estimate.stakeLamports)}</span>
+          </div>
+        )}
+        {stranded && <StrandedSummary data={stranded} />}
       </div>
 
       {/* Actions */}
@@ -130,10 +185,10 @@ export function CheckResult({
           {copied ? <Check size={16} strokeWidth={1.75} aria-hidden /> : <Link2 size={16} strokeWidth={1.5} aria-hidden />}
           {copied ? "Link copied" : "Copy share link"}
         </button>
-        {has &&
+        {canClaim &&
           (isOwnWallet ? (
             <LinkButton href="/app" variant="primary">
-              Open dashboard
+              Claim in App
             </LinkButton>
           ) : (
             <ConnectButton variant="primary" label="Connect to claim" />
