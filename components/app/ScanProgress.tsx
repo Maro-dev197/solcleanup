@@ -16,9 +16,11 @@ const STEPS: { phase: ScanPhase; label: string }[] = [
   { phase: "token2022", label: "Token-2022 accounts" },
   { phase: "mints", label: "Token mints" },
   { phase: "market", label: "Prices and names" },
+  { phase: "excess", label: "Stranded SOL" },
+  { phase: "rewards", label: "Checking rewards" },
 ];
 
-const ORDER: ScanPhase[] = ["token", "token2022", "mints", "market", "done"];
+const ORDER: ScanPhase[] = [...STEPS.map((s) => s.phase), "done"];
 const ease = [0.16, 1, 0.3, 1] as const;
 
 const fmt = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
