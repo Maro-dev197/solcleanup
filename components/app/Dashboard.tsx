@@ -612,7 +612,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
 
       {/* Sticky action bar */}
       <AnimatePresence>
-        {!panel && result && counts.ready + counts.burn > 0 && (
+        {!review && !panel && result && counts.ready + counts.burn > 0 && (
           <motion.div
             initial={{ y: 120, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
