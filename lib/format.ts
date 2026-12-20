@@ -1,3 +1,4 @@
+import { GROUP_SWAP_MIN_USD, SWAP_MIN_USD } from "./config";
 import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 
 /** Lamports → SOL as a number. Precise enough for display (< 2^53 lamports). */
@@ -21,6 +22,16 @@ export function formatUsd(value: number | null | undefined): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+}
+
+/** Avoid rounding a burn or group-only balance up to a swap threshold. */
+export function formatBalanceUsd(value: number | null): string {
+  if (value !== null) {
+    for (const floor of [GROUP_SWAP_MIN_USD, SWAP_MIN_USD]) {
+      if (value < floor && value >= floor - 0.005) return "<" + formatUsd(floor);
+    }
+  }
+  return formatUsd(value);
 }
 
 /** Token balance with sensible precision. */
