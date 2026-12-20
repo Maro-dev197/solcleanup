@@ -30,3 +30,17 @@ export function explicitLimit(instructions: TransactionInstruction[]) {
   const ix = instructions.find(i => i.programId.equals(ComputeBudgetProgram.programId) && i.data[0] === 2);
   return ix?.data.readUInt32LE(1);
 }
+
+// Make both fields explicit before the first simulation. Wallets otherwise
+// have to choose a price or limit after the app has already shown a quote.
+export function reviewBudget(instructions: TransactionInstruction[]) {
+  const budget = instructions.filter(ix => ix.programId.equals(ComputeBudgetProgram.programId));
+  const limit = budget.find(ix => ix.data[0] === 2);
+  const price = budget.find(ix => ix.data[0] === 3);
+  if (limit && price) return instructions;
+  return [
+    limit ?? ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+    price ?? ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 0 }),
+    ...instructions.filter(ix => ix !== limit && ix !== price),
+  ];
+}
