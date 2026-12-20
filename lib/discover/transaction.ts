@@ -3,7 +3,8 @@ import {
   type TransactionInstruction, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import { sendAndConfirm, type SigningWallet } from "../close";
-import { signBatch, signReviewed, type FeeQuote } from "../walletBatch";
+import { checkWalletBlockhash, signBatch, signReviewed, type FeeQuote, WalletSubmissionUnknownError } from "../walletBatch";
+import { sendWalletClaim, vaultBalanceGuard } from "../walletClose";
 import { computeIssue, explicitLimit, reviewBudget, sizeIssue, V0_PACKET_BYTES } from "../walletBudget";
 import { type Balance, units } from "./balances";
 
@@ -27,6 +28,7 @@ export interface Action {
   // Number of rent sources touched by a close operation, including NFT metadata.
   closeCount?: number;
   rewardFees?: Balance[];
+  pumpCreator?: { vault: PublicKey; gross: bigint };
   minimumGain?: bigint;
   requirePositiveNet?: boolean;
   // A token reward must actually credit an account held by the reviewed wallet.
@@ -40,7 +42,7 @@ export interface Preview {
 }
 
 async function simulateAction(connection: Connection, owner: PublicKey, action: Action,
-  block?: BlockhashWithExpiryBlockHeight, discovery = false) {
+  block?: BlockhashWithExpiryBlockHeight, discovery = false, approvedMessage?: VersionedTransaction["message"]) {
   requireCheck(!action.expires || Date.now() < action.expires, "The quote expired. Review a fresh quote.");
   const credits = action.credits ?? [];
   const [{ blockhash, lastValidBlockHeight }, before] = await Promise.all([
@@ -50,12 +52,12 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
   const balance = before[0]?.lamports ?? 0;
   requireCheck(Number.isSafeInteger(balance) && balance > 0, "Add SOL to this wallet to pay network fees.");
   const instructions = discovery ? action.instructions : reviewBudget(action.instructions);
-  const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: blockhash, instructions })
+  const msg = approvedMessage ?? new TransactionMessage({ payerKey: owner, recentBlockhash: blockhash, instructions })
     .compileToV0Message(action.tables);
   const tx = new VersionedTransaction(msg);
   if (discovery) {
     requireCheck(tx.serialize().length <= V0_PACKET_BYTES, "This route is too large.");
-  } else {
+  } else if (!approvedMessage) {
     const issue = sizeIssue(tx, action.closeCount);
     if (issue) throw new ReviewError(issue + " Leave this operation unselected or request a fresh route.");
   }
@@ -71,7 +73,7 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
   requireCheck(!simulation.value.err && after?.[0],
     "Simulation failed. Check available SOL for fees and account deposits, then scan again.");
   const limit = explicitLimit(instructions);
-  if (!discovery && limit !== undefined) {
+  if (!discovery && !approvedMessage && limit !== undefined) {
     const issue = computeIssue(limit, simulation.value.unitsConsumed, action.closeCount);
     if (issue) throw new ReviewError(issue);
   }
@@ -103,8 +105,9 @@ export async function estimateCredits(connection: Connection, owner: PublicKey, 
   return (await simulateAction(connection, owner, action, block, true)).deltas;
 }
 
-export async function simulate(connection: Connection, owner: PublicKey, action: Action, block?: BlockhashWithExpiryBlockHeight) {
-  const result = await simulateAction(connection, owner, action, block);
+export async function simulate(connection: Connection, owner: PublicKey, action: Action,
+  block?: BlockhashWithExpiryBlockHeight, approvedMessage?: VersionedTransaction["message"]) {
+  const result = await simulateAction(connection, owner, action, block, false, approvedMessage);
   requireCheck(!result.deltas.length || result.deltas.some((amount) => amount > 0n),
     "No reward reached this wallet in simulation. Scan again.");
   requireCheck(result.fee != null, "Unable to verify the network fee. Review again.");
@@ -130,6 +133,18 @@ function feeQuote({ action, fee, change }: Preview): FeeQuote {
   return { fee, net, swapRent: action.swapRentLamports };
 }
 
+// Check the actual wallet message (without signatures) immediately before
+// a fixed reward transfer. This preserves credit and minimum-gain checks when
+// a wallet reprices the transaction or refreshes the blockhash.
+async function recheckReward(connection: Connection, owner: PublicKey, preview: Preview,
+  signed: VersionedTransaction, quote: FeeQuote, lastValidBlockHeight: number) {
+  const { fee, change } = await simulate(connection, owner, preview.action,
+    { blockhash: signed.message.recentBlockhash, lastValidBlockHeight }, signed.message);
+  requireCheck(fee === (quote.adjustedFee ?? preview.fee), "The network fee changed. Review again.");
+  requireCheck(preview.action.minimumGain !== undefined || change + fee >= preview.change + preview.fee,
+    "The transaction cost went up. Review it again.");
+}
+
 export async function approve(connection: Connection, wallet: SigningWallet, preview: Preview, current: () => boolean,
   onBroadcast: (signature: string) => void, onPhase?: (phase: "signing" | "sending") => void, quote = feeQuote(preview)) {
   const { action } = preview;
@@ -145,17 +160,17 @@ export async function approve(connection: Connection, wallet: SigningWallet, pre
   // net reward delta after approval in case the payout changed meanwhile.
   if (action.kind === "stranded" || action.rewardFees) {
     await action.recheck();
-    if (action.rewardFees) await checkedTransaction(connection, wallet.publicKey, preview,
-      { blockhash: tx.message.recentBlockhash, lastValidBlockHeight });
+    if (action.rewardFees) await recheckReward(connection, wallet.publicKey, preview, signed, quote, lastValidBlockHeight);
     requireCheck(current(), "Wallet changed. Nothing was submitted.");
   }
   if (quote.adjustedFee !== undefined) {
+    if (quote.refreshedBlockhash) await checkWalletBlockhash(connection, quote.refreshedBlockhash);
     requireCheck(await connection.getBlockHeight("confirmed") <= lastValidBlockHeight &&
       current() && (!action.expires || Date.now() < action.expires), "Wallet changed or approval expired. Review again.");
   }
   if (action.signer) signed.sign([action.signer]);
   onPhase?.("sending");
-  const outcome = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight, onBroadcast);
+  const outcome = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight, onBroadcast, quote.refreshedBlockhash);
   requireCheck(!outcome.err, "Transaction failed on-chain. A network fee may still apply.");
   return outcome.signature;
 }
@@ -164,12 +179,44 @@ type Events = {
   current: () => boolean;
   phase: (phase: "preparing" | "signing" | "sending") => void;
   broadcast: (signature: string) => void;
-  confirmed: (index: number, signature: string, adjustedFee?: number) => void;
+  confirmed: (index: number, signature: string, adjustedFee?: number, confirmedNet?: number) => void;
 };
+
+// A native wallet send is selected before any prompt. Never fall back to a
+// second request after rejection, a wallet block, or an uncertain broadcast.
+async function sendCreatorClaim(connection: Connection, owner: PublicKey, send: NonNullable<SigningWallet["sendCreator"]>,
+  preview: Preview, { current, phase, broadcast, confirmed }: Events) {
+  const { action } = preview;
+  const creator = action.pumpCreator;
+  const fee = action.rewardFees?.[0]?.lamports;
+  requireCheck(current() && creator && !action.signer && !action.expires && !action.tables?.length &&
+    !action.credits?.length && !action.closeCount && action.rewardFees?.length === 1 && fee !== undefined &&
+    action.minimumGain === creator.gross - fee && action.minimumGain > 0n);
+  phase("preparing");
+  const [reserve] = await Promise.all([connection.getMinimumBalanceForRentExemption(0, "confirmed"), action.recheck()]);
+  requireCheck(Number.isSafeInteger(reserve) && reserve > 0 && current());
+  const guard = vaultBalanceGuard(creator.vault, BigInt(reserve) + creator.gross);
+  const { context, value } = await connection.getLatestBlockhashAndContext("confirmed");
+  const { tx } = await checkedTransaction(connection, owner, {
+    ...preview, action: { ...action, instructions: [guard, ...action.instructions], requirePositiveNet: true },
+  }, value);
+  requireCheck(current(), "Wallet changed. Review again.");
+  phase("signing");
+  const result = await sendWalletClaim(connection, send, tx, { ...creator, minimum: Number(action.minimumGain) },
+    context.slot, signature => { broadcast(signature); phase("sending"); });
+  if (!result.ok) {
+    if (result.unverified) throw new WalletSubmissionUnknownError(result.error);
+    throw new ReviewError(result.error);
+  }
+  confirmed(0, result.signature, undefined, result.netLamports);
+}
 
 export async function approveSelection(connection: Connection, wallet: SigningWallet, previews: Preview[], events: Events) {
   const { current, phase, broadcast, confirmed } = events;
   requireCheck(previews.length, "Select at least one transaction.");
+  if (previews.length === 1 && previews[0]!.action.pumpCreator && wallet.sendCreator) {
+    return sendCreatorClaim(connection, wallet.publicKey, wallet.sendCreator, previews[0]!, events);
+  }
   if (previews.length === 1 || !wallet.signAllTransactions) {
     for (const [index, preview] of previews.entries()) {
       requireCheck(current(), "Wallet changed. Review again.");
@@ -220,9 +267,11 @@ export async function approveSelection(connection: Connection, wallet: SigningWa
     // Earlier claims can affect later accounts. Preflight also stays enabled on send.
     const preview = previews[index]!;
     if (index > 0 || preview.action.kind === "stranded" || preview.action.rewardFees) await preview.action.recheck();
-    if (preview.action.rewardFees) await checkedTransaction(connection, wallet.publicKey, preview, block);
+    const quote = quotes[index]!;
+    if (preview.action.rewardFees) await recheckReward(connection, wallet.publicKey, preview, signed[index]!, quote, block.lastValidBlockHeight);
+    if (quote.refreshedBlockhash) await checkWalletBlockhash(connection, quote.refreshedBlockhash);
     await checkHeight(index);
-    const outcome = await sendAndConfirm(connection, bytes, block.lastValidBlockHeight, broadcast);
+    const outcome = await sendAndConfirm(connection, bytes, block.lastValidBlockHeight, broadcast, quote.refreshedBlockhash);
     requireCheck(!outcome.err, "Transaction failed on-chain. A network fee may still apply.");
     confirmed(index, outcome.signature, quotes[index]!.adjustedFee);
   }
