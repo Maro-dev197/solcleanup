@@ -1,4 +1,4 @@
-/** The renderer only receives the figures printed on the card. */
+/** The renderer receives display figures and optional local artwork, never wallet data. */
 export type CardStyle = "paper" | "blue" | "ink";
 export interface CardFigures {
   amount: string;
@@ -103,7 +103,31 @@ function engraving(ctx: Context, { stock, line, accent }: Palette) {
   ctx.restore();
 }
 
-export async function renderShareCard({ amount, detail, portfolio }: CardFigures, style: CardStyle): Promise<Blob> {
+// Center-crop without distortion. Keep the left side close to the original
+// paper/ink color so the amount stays legible even on a busy photograph.
+function drawBackground(ctx: Context, photo: ImageBitmap, palette: Palette) {
+  const { width, height } = ctx.canvas;
+  const scale = Math.max(width / photo.width, height / photo.height);
+  const w = photo.width * scale;
+  const h = photo.height * scale;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(photo, (width - w) / 2, (height - h) / 2, w, h);
+  const shade = ctx.createLinearGradient(0, 0, width, 0);
+  shade.addColorStop(0, palette.stock + "f5");
+  shade.addColorStop(0.36, palette.stock + "e6");
+  shade.addColorStop(0.55, palette.stock + "cf");
+  shade.addColorStop(0.8, palette.stock + "26");
+  shade.addColorStop(1, palette.stock + "00");
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 0, width, height);
+}
+
+export async function renderShareCard(
+  { amount, detail, portfolio }: CardFigures,
+  style: CardStyle,
+  photo?: ImageBitmap,
+  showEmblem = !photo,
+): Promise<Blob> {
   const fonts = getComputedStyle(document.documentElement);
   const sans = fonts.getPropertyValue("--font-geist-sans").trim() || "sans-serif";
   const mono = fonts.getPropertyValue("--font-geist-mono").trim() || "monospace";
@@ -116,7 +140,8 @@ export async function renderShareCard({ amount, detail, portfolio }: CardFigures
   const palette = colors[style];
   ctx.fillStyle = palette.stock;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  engraving(ctx, palette);
+  if (photo) drawBackground(ctx, photo, palette);
+  if (showEmblem) engraving(ctx, palette);
   brand(ctx, palette);
   ctx.fillStyle = palette.ink;
   ctx.font = `600 48px ${sans}`;
