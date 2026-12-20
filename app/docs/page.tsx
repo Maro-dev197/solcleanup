@@ -4,9 +4,9 @@ import { Footer } from "@/components/site/Footer";
 import { DocsView } from "@/components/docs/DocsView";
 
 export const metadata: Metadata = pageMetadata({
-  title: "Solana token account rent, explained",
+  title: "Solana claims, swaps and wallet approvals",
   description:
-    "How Solana token account rent works, and exactly what SolCleanup reads, builds and charges: account rules, batching, fees, network costs and privacy.",
+    "Learn how Rewards Finder, Stranded SOL and Sweep & Swap work, what you can claim with rent, and how to review several transactions in one wallet request.",
   path: "/docs",
 });
 
