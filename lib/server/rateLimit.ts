@@ -24,6 +24,7 @@ export interface Limit {
 
 export const LIMITS = {
   portfolio: { name: "portfolio", max: 20, windowSec: 60 },
+  receipts: { name: "portfolio-receipts", max: 55, windowSec: 60 },
   referralRead: { name: "referral-read", max: 60, windowSec: 60 },
   referralCreate: { name: "referral-create", max: 5, windowSec: 600 },
   referralRename: { name: "referral-rename", max: 10, windowSec: 600 },
@@ -58,7 +59,9 @@ export async function rateLimit(req: Request, limit: Limit): Promise<NextRespons
   let allowed: boolean;
   const client = db();
   if (client) {
-    const { data, error } = await client.rpc("hit_rate_limit", { p_key: key, p_limit: limit.max, p_window_seconds: limit.windowSec });
+    const query = client.rpc("hit_rate_limit", { p_key: key, p_limit: limit.max, p_window_seconds: limit.windowSec });
+    if (limit === LIMITS.portfolio || limit === LIMITS.receipts) query.abortSignal(AbortSignal.timeout(1500));
+    const { data, error } = await query;
     allowed = error ? memoryHit(key, limit) : data === true;
   } else {
     allowed = memoryHit(key, limit);
