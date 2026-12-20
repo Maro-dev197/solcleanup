@@ -7,7 +7,7 @@
  *   3. per account: [burnChecked, dust only] + [harvestWithheldTokensToMint,
  *      Token-2022 with withheld fees only] + closeAccount; or, for a pump.fun
  *      reward account, pump.fun's close_user_volume_accumulator
- *      (owner = user, destination = user; at most 22 slots, a burn costs 3)
+ *      (owner = user, destination = user; a burn costs 3 slots)
  *   4. SystemProgram.transfer → FEE_WALLET (rent fee plus any paired cashback fee)
  *      With a referrer, the same fee is split: the referrer's share (basis points of the fee) goes
  *      to the referrer in a second transfer. The user pays the same total.
@@ -44,22 +44,18 @@ import {
   PRIORITY_FEE_MIN,
   PRIORITY_FEE_PERCENTILE,
   TOKEN_PROGRAM_ID,
-  TX_BYTES_HEADROOM,
-  WALLET_GUARD_BASE_BYTES,
-  WALLET_GUARD_BYTES_PER_CLOSE,
   VALUE_THRESHOLD_USD,
 } from "./config";
 import { mustPreserve, rewardFeeFor } from "./cleanup";
 import { fetchPrices } from "./market";
-import { BatchSigningError, signBatch } from "./walletBatch";
+import { BatchSigningError, signBatch, signReviewed } from "./walletBatch";
+import { computeIssue, sizeIssue, walletByteLimit } from "./walletBudget";
 import { decodeError, isUserRejection } from "./errors";
 import { feeFor, type ScannedAccount } from "./scan";
 import { createBurnNftInstruction } from "./nft";
 import { createBurnCnftInstruction, fetchCnftProof } from "./cnft";
 
 export interface Batch {
-  /** Use the program defaults if the two optional budget instructions would force a split. */
-  defaultBudget?: boolean;
   index: number;
   accounts: ScannedAccount[];
   rentLamports: number;
@@ -150,14 +146,12 @@ const slotCost = (a: ScannedAccount) =>
   a.kind === "pump"
     ? 2
     : a.kind === "token" ? (a.burn ? BURN_SLOT_COST + (a.harvest ? 1 : 0) : a.harvest ? 2 : 1) : BURN_SLOT_COST;
-const MAX_TX_BYTES = 1232;
 /**
  * Largest transaction we build for these accounts: the hard limit minus room for
  * the guard instructions the wallet adds, which grow with each account closed.
  */
 export const txByteBudget = (slice: ScannedAccount[]): number =>
-  MAX_TX_BYTES -
-  Math.max(TX_BYTES_HEADROOM, WALLET_GUARD_BASE_BYTES + WALLET_GUARD_BYTES_PER_CLOSE * rentSources(slice).length);
+  walletByteLimit(rentSources(slice).length);
 const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
 
 const toBatch = (slice: ScannedAccount[], index: number, referral?: Referral): Batch =>
@@ -167,21 +161,15 @@ const toBatch = (slice: ScannedAccount[], index: number, referral?: Referral): B
     referral?.wallet,
   );
 
-/** Measure the real message, keeping the same guard space even for a compact claim. */
+/** Split between complete operations. Never drop budget instructions to force a fit. */
 function fitBatch(owner: PublicKey, batch: Batch, reservedBytes: number): Batch | null {
   const budget = txByteBudget(batch.accounts) - reservedBytes;
-  const fits = (b: Batch) => {
-    try {
-      const ixs = buildInstructions(owner, b, CU_SIMULATION_LIMIT, PRIORITY_FEE_MAX);
-      return compile(owner, ixs, DUMMY_BLOCKHASH).serialize().length <= budget;
-    } catch {
-      return false;
-    }
-  };
-  if (fits(batch)) return batch;
-  if (!batch.accounts.some((a) => a.pump?.cashbackLamports)) return null;
-  const compact = { ...batch, defaultBudget: true };
-  return fits(compact) ? compact : null;
+  try {
+    const ixs = buildInstructions(owner, batch, CU_SIMULATION_LIMIT, PRIORITY_FEE_MAX);
+    return compile(owner, ixs, DUMMY_BLOCKHASH).serialize().length <= budget ? batch : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -225,7 +213,7 @@ export function buildInstructions(
   computeUnitLimit: number,
   priorityMicroLamports: number,
 ): TransactionInstruction[] {
-  const ixs: TransactionInstruction[] = batch.defaultBudget ? [] : [
+  const ixs: TransactionInstruction[] = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnitLimit }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityMicroLamports }),
   ];
@@ -356,6 +344,8 @@ async function simulate(
 ): Promise<{ unitsConsumed: number | null; error: string | null; reclaimed: number | null }> {
   const tx = compile(owner, buildInstructions(owner, batch, CU_SIMULATION_LIMIT, priority), blockhash);
   const sources = rentSources(batch.accounts);
+  const size = sizeIssue(tx, sources.length);
+  if (size) return { unitsConsumed: null, error: size, reclaimed: null };
   const sim = await connection.simulateTransaction(tx, {
     sigVerify: false,
     replaceRecentBlockhash: true,
@@ -456,9 +446,9 @@ export async function planClose(
     simulated.push({
       ...batch,
       computeUnitLimit: cu,
-      priorityMicroLamports: batch.defaultBudget ? 0 : priority,
-      networkFeeLamports: networkFeeFor(cu, batch.defaultBudget ? 0 : priority),
-      simulationError: result.error,
+      priorityMicroLamports: priority,
+      networkFeeLamports: networkFeeFor(cu, priority),
+      simulationError: result.error ?? computeIssue(cu, result.unitsConsumed ?? undefined, rentSources(batch.accounts).length),
       instructionCount: buildInstructions(owner, batch, cu, priority).length,
     });
     onProgress?.(simulated.length, batches.length);
@@ -576,7 +566,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Send a signed transaction and wait for it to be confirmed, quickly:
- *  - the first send keeps the RPC's preflight check (the user may have waited
+ *  - every send keeps the RPC's preflight check (the user may have waited
  *    in their wallet since our simulation; a failing transaction shouldn't land);
  *  - status is checked every 400 ms instead of waiting seconds between looks;
  *  - the same signed bytes are re-sent every 2 s until it lands, so a dropped
@@ -590,7 +580,8 @@ export async function sendAndConfirm(
   lastValidBlockHeight: number,
   onBroadcast?: (signature: string) => void,
 ): Promise<{ signature: string; err: unknown }> {
-  const signature = await connection.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 0 });
+  const options = { skipPreflight: false, preflightCommitment: "confirmed" as const, maxRetries: 0 };
+  const signature = await connection.sendRawTransaction(raw, options);
   onBroadcast?.(signature);
   let lastSend = Date.now();
   let lastHeightCheck = 0;
@@ -601,7 +592,7 @@ export async function sendAndConfirm(
     const now = Date.now();
     if (now - lastSend >= 2000) {
       lastSend = now;
-      void connection.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => undefined);
+      void connection.sendRawTransaction(raw, options).catch(() => undefined);
     }
     if (now - lastHeightCheck >= 2000) {
       lastHeightCheck = now;
@@ -648,7 +639,6 @@ export async function executePlan(
   if (!wallet.signTransaction || (total > 1 && wallet.signAllTransactions)) {
     return executeAllAtOnce(connection, wallet, plan, onProgress, current);
   }
-  const signOne = wallet.signTransaction;
 
   emit("preparing", 1);
   for (let i = 0; i < plan.ready.length; i++) {
@@ -656,41 +646,34 @@ export async function executePlan(
     if (!batch) continue;
     const position = i + 1;
 
-    const burns = batch.accounts.filter((a) => a.kind === "token" && a.burn);
-    if (burns.length && (await preflightCheck(connection, owner, burns)).length) {
-      outcomes.push(failed(batch, "A token changed or its price couldn’t be verified. Scan again."));
-      emit("sending", position);
-      continue;
-    }
-
-    // Rebuild with a fresh blockhash and simulate right before this prompt.
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
-    const tx = compile(owner, buildInstructions(owner, batch, batch.computeUnitLimit, batch.priorityMicroLamports), blockhash);
-    const sim = await connection.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" });
-    if (sim.value.err) {
-      outcomes.push(failed(batch, decodeError(sim.value.err, sim.value.logs ?? undefined)));
-      emit("sending", position);
-      continue;
-    }
-
-    if (!current()) break;
-    emit("signing", position);
+    if (i > 0) emit("preparing", position);
+    let lastValidBlockHeight: number;
     let signed: VersionedTransaction;
     try {
-      signed = await signOne(tx);
+      if (!current()) break;
+      if ((await preflightCheck(connection, owner, batch.accounts)).length) {
+        throw new BatchSigningError("An account changed or couldn’t be verified. Scan again.");
+      }
+      const block = await connection.getLatestBlockhash("confirmed");
+      lastValidBlockHeight = block.lastValidBlockHeight;
+      const tx = await prepareCloseForSigning(connection, owner, batch, block.blockhash);
+      if (!current()) break;
+      emit("signing", position);
+      signed = await signReviewed(wallet, tx);
       if (!current()) break;
     } catch (e) {
       // The user said no (or the wallet errored): stop here, keep what landed.
       if (isUserRejection(e) && !outcomes.some((o) => o.ok)) throw e;
-      const reason = isUserRejection(e) ? "Not signed: you stopped in your wallet" : decodeError(e);
-      for (const rest of plan.ready.slice(i)) outcomes.push(failed(rest, reason));
+      if (e instanceof BatchSigningError && !outcomes.some(o => o.ok)) throw e;
+      const reason = e instanceof BatchSigningError ? e.message : isUserRejection(e) ? "Not signed: you stopped in your wallet" : decodeError(e);
+      for (const rest of plan.ready.slice(i)) outcomes.push(failed(rest, rest === batch ? reason : "Not sent"));
       break;
     }
 
     emit("sending", position);
     let signature: string | null = null;
     try {
-      const sent = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight);
+      const sent = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight, (sig) => { signature = sig; });
       signature = sent.signature;
       if (sent.err) throw sent.err;
       closed += batch.accounts.length;
@@ -705,6 +688,8 @@ export async function executePlan(
       });
     } catch (e) {
       outcomes.push(failed(batch, decodeError(e), signature));
+      for (const rest of plan.ready.slice(i + 1)) outcomes.push(failed(rest, "Not sent"));
+      break;
     }
     emit("sending", position);
   }
@@ -712,6 +697,18 @@ export async function executePlan(
   outcomes.sort((a, b) => a.index - b.index);
   emit("done", total);
   return outcomes;
+}
+
+async function prepareCloseForSigning(connection: Connection, owner: PublicKey, batch: SimulatedBatch, blockhash: string) {
+  const tx = compile(owner, buildInstructions(owner, batch, batch.computeUnitLimit, batch.priorityMicroLamports), blockhash);
+  const closes = rentSources(batch.accounts).length;
+  const size = sizeIssue(tx, closes);
+  if (size) throw new BatchSigningError(size);
+  const sim = await connection.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" });
+  if (sim.value.err) throw new BatchSigningError("A transaction failed simulation. Rescan before signing.");
+  const problem = computeIssue(batch.computeUnitLimit, sim.value.unitsConsumed, closes);
+  if (problem) throw new BatchSigningError(problem);
+  return tx;
 }
 
 /** Every reviewed batch must still be valid before opening the wallet. */
@@ -736,10 +733,7 @@ async function executeAllAtOnce(
   const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
   const prepared: VersionedTransaction[] = [];
   for (const batch of plan.ready) {
-    const tx = compile(owner, buildInstructions(owner, batch, batch.computeUnitLimit, batch.priorityMicroLamports), blockhash);
-    const sim = await connection.simulateTransaction(tx, { sigVerify: false, commitment: "confirmed" });
-    if (sim.value.err) throw new BatchSigningError("A transaction failed simulation. Rescan before signing.");
-    prepared.push(tx);
+    prepared.push(await prepareCloseForSigning(connection, owner, batch, blockhash));
   }
   const valid = async () => await connection.getBlockHeight("confirmed") <= lastValidBlockHeight && current();
   if (!await valid()) throw new BatchSigningError("Wallet changed or request expired. Rescan before signing.");
