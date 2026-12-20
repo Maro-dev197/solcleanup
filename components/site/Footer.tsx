@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ExternalLink } from "lucide-react";
 import { Logo } from "@/components/ui/Logo";
 import { FooterWordmark } from "./FooterWordmark";
-import { DISCORD_URL, FEE_WALLET, GITHUB_URL, VALUE_THRESHOLD_USD, X_URL, solscanAccount } from "@/lib/config";
+import { DISCORD_URL, FEE_WALLET, GITHUB_URL, X_URL, solscanAccount } from "@/lib/config";
 
 /** `seamless` drops the top rule, for pages whose last section already fades into the footer (home). */
 export function Footer({ seamless = false }: { seamless?: boolean } = {}) {
@@ -74,12 +74,8 @@ export function Footer({ seamless = false }: { seamless?: boolean } = {}) {
         </nav>
       </div>
       <div className="border-t border-line">
-        <p className="mx-auto max-w-[1200px] px-6 py-6 text-12 text-meta">
-          Not financial advice. Closing an account is permanent; SolCleanup closes empty accounts, and burns dust under ${VALUE_THRESHOLD_USD} only when you choose to. Use at your own
-          discretion.
-        </p>
+        <FooterWordmark />
       </div>
-      <FooterWordmark />
     </footer>
   );
 }
