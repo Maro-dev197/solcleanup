@@ -1,5 +1,7 @@
 "use client";
 
+import { rememberActivity } from "@/lib/portfolioSession";
+
 /**
  * Close flow state machine:
  *   idle → checking (pre-flight re-read + simulation) → blocked
@@ -19,7 +21,7 @@ import {
   type PreflightOffender,
 } from "@/lib/close";
 import type { ScannedAccount } from "@/lib/scan";
-import { BatchSigningError } from "@/lib/walletBatch";
+import { BatchSigningError, claimSigningMethods } from "@/lib/walletBatch";
 import { decodeError, isUserRejection } from "@/lib/errors";
 import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib/referral";
 
@@ -34,7 +36,9 @@ export type CloseState =
 
 export function useClose() {
   const { connection } = useConnection();
-  const { publicKey, signTransaction, signAllTransactions } = useWallet();
+  const adapter = useWallet();
+  const { publicKey } = adapter;
+  const { signTransaction, signAllTransactions } = claimSigningMethods(adapter.wallet?.adapter.name, adapter);
   const session = useRef(0);
   useEffect(() => () => { session.current++; }, [publicKey]);
   const [state, setState] = useState<CloseState>({ status: "idle" });
@@ -54,6 +58,7 @@ export function useClose() {
           (progress) => setState({ status: "executing", plan, progress }),
           () => start === session.current,
         );
+        for (const outcome of outcomes) if (outcome.ok) rememberActivity(publicKey.toBase58(), outcome.signature);
         setState({ status: "done", plan, outcomes });
         // Referred claims: let the server verify them on-chain for the referrer's stats.
         const code = storedReferralCode();
@@ -99,7 +104,7 @@ export function useClose() {
           referrer ?? undefined,
         );
         if (start !== session.current) return;
-        if (plan.ready.length === 0) {
+        if (!plan.ready.length || plan.ready.length !== plan.batches.length) {
           const reason = plan.batches.find((b) => b.simulationError)?.simulationError ?? "No transaction passed simulation";
           setState({ status: "error", message: `${reason}. Nothing was sent to your wallet`, rejected: false });
           return;
