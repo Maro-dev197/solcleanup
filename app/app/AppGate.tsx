@@ -54,7 +54,7 @@ export function AppGate() {
 
   return (
     <>
-      <Dashboard owner={publicKey} />
+      <Dashboard key={publicKey.toBase58()} owner={publicKey} />
       <div className="mt-16 flex justify-center">
         <Button variant="ghost" size="sm" onClick={() => void disconnect()}>
           <LogOut size={16} strokeWidth={1.5} aria-hidden />
