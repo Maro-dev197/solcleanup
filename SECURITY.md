@@ -15,7 +15,9 @@ SolCleanup is a **front-end only** application:
 
 - It deploys **no on-chain program**. Every instruction it builds targets an
   existing, widely used program (System, Compute Budget, SPL Token,
-  Token-2022, Metaplex Token Metadata, Metaplex Bubblegum).
+  Token-2022, Metaplex Token Metadata, Metaplex Bubblegum, Associated Token,
+  Pump.fun, PumpSwap, Orca Whirlpools, Raydium CLMM, Farms and LaunchLab,
+  Meteora DLMM and DAMM v2, Kamino Farms, Stake and Jupiter).
 - It runs **no server that holds keys**. Transactions are built in the
   browser and signed by the user's own wallet.
 
@@ -30,20 +32,21 @@ Solana programs listed above.
 ## Design guarantees
 
 These are enforced in code (`lib/close.ts`, `lib/scan.ts`, `lib/nft.ts`,
-`lib/cnft.ts`). A report showing any of them can be broken is in scope.
+`lib/cnft.ts`, `lib/discover/`). A report showing any of them can be broken is in scope.
 
 1. **No private key or seed phrase** is ever requested, stored, logged or
    transmitted.
-2. **No `approve`, `revoke`, `setAuthority`, token `transfer` /
-   `transferChecked`, or delegation instruction is ever constructed.** The app
-   cannot grant anyone control over a user's tokens.
-3. **`closeAccount` always uses the account owner as the rent destination**
-   (and as the authority). NFT burns (Token Metadata `BurnV1`) use the owner as
-   the authority, so the released rent also returns to the owner.
-4. **The only outbound SOL transfers are the disclosed service fee**: one
-   `SystemProgram.transfer` to the public fee wallet, and, when the user
-   arrived through a referral link, a second transfer of part of that same
-   fee to the referrer. The total never exceeds the disclosed fee.
+2. **No delegation or spending approvals.** Only an explicit swap can move
+   the selected token balance via `transferChecked`. The destination is a
+   temporary account under an ephemeral signer. Jupiter never receives the
+   connected wallet signer or its original token account.
+3. **Rent returns to the connected wallet.** Temporary accounts use the
+   ephemeral authority and close to that wallet in the same transaction.
+   Claims use that wallet or its associated token accounts as destinations.
+4. **Fees are disclosed before approval.** The service receives 3.5% of
+   reclaimed rent and 3% on optional swaps. A referral can receive part of
+   the rent fee. Temporary deposits fund account creation and do not count
+   toward the rent fee.
 5. **Every transaction is simulated before the signature prompt**, first when
    the plan is built and again with a fresh blockhash immediately before the
    wallet opens. A transaction that fails simulation never reaches the wallet.
