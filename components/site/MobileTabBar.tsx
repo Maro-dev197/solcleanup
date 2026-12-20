@@ -12,14 +12,13 @@
  * moves without the lens.
  */
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion, useSpring, useTransform } from "framer-motion";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import {
   ArrowUpRight,
   BookOpen,
   ChartColumnBig,
-  CircleHelp,
   Ellipsis,
   Gift,
   House,
@@ -54,7 +53,6 @@ function layout(connected: boolean, admin: boolean): { tabs: Tab[]; extras: Extr
   const pages: Extra[] = [
     ...(connected ? [{ label: "Scan a wallet", href: "/check", Icon: ScanSearch }] : []),
     { label: "How it works", href: "/how-it-works", Icon: Workflow },
-    { label: "FAQ", href: "/faq", Icon: CircleHelp },
     { label: "Docs", href: "/docs", Icon: BookOpen },
     ...(admin ? [{ label: "Admin", href: "/control-room", Icon: ShieldCheck }] : []),
   ];
@@ -70,7 +68,6 @@ function tabFor(tabs: Tab[], pathname: string): string {
 
 export function MobileTabBar({ connected, admin }: { connected: boolean; admin: boolean }) {
   const pathname = usePathname() ?? "/";
-  const router = useRouter();
   const reduce = useReducedMotion();
   const { tabs, extras } = useMemo(() => layout(connected, admin), [connected, admin]);
 
@@ -122,12 +119,15 @@ export function MobileTabBar({ connected, admin }: { connected: boolean; admin: 
     [value, x, w],
   );
 
+  // The resize observer can outlive a route change (e.g. rotating after opening App).
+  const latestPlace = useRef(place);
+  useLayoutEffect(() => { latestPlace.current = place; }, [place]);
   useLayoutEffect(() => {
     const el = track.current;
     if (!el) return;
     const measure = () => {
       setTrackW(el.offsetWidth);
-      place(true);
+      latestPlace.current(true);
     };
     measure();
     setReady(true);
@@ -148,15 +148,6 @@ export function MobileTabBar({ connected, admin }: { connected: boolean; admin: 
     const c = animate(lens, [lens.get(), 1, 1, 0], { duration: 0.55, times: [0, 0.16, 0.55, 1], ease: ["easeOut", "linear", "easeInOut"] });
     return () => c.stop();
   }, [value, reduce, place, lens]);
-
-  const go = (e: React.MouseEvent<HTMLAnchorElement>, t: Tab) => {
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    setMoreOpen(false);
-    if (!t.href || t.key === routeTab) return;
-    setPending(t.key);
-    router.push(t.href);
-  };
 
   const itemCls = "relative z-10 flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-[20px] py-2 text-12 font-medium";
 
@@ -248,7 +239,10 @@ export function MobileTabBar({ connected, admin }: { connected: boolean; admin: 
               else items.current.delete(t.key);
             };
             return t.href ? (
-              <Link key={t.key} ref={ref} href={t.href} onClick={(e) => go(e, t)} aria-current={t.key === routeTab ? "page" : undefined} className={itemCls}>
+              <Link key={t.key} ref={ref} href={t.href} prefetch={true} onNavigate={() => {
+                setMoreOpen(false);
+                if (t.key !== routeTab) setPending(t.key);
+              }} aria-current={t.key === routeTab ? "page" : undefined} className={itemCls}>
                 {inner}
               </Link>
             ) : (
@@ -267,22 +261,20 @@ export function MobileTabBar({ connected, admin }: { connected: boolean; admin: 
           })}
 
           {/* The lens: clear glass over the bar, holding a magnified copy of the tabs. */}
-          {!reduce && (
-            <motion.span
-              aria-hidden
-              style={{ x, width: w, scaleX, scaleY, opacity: glass }}
-              className="pointer-events-none absolute bottom-1.5 left-0 top-1.5 z-20 overflow-hidden rounded-[20px] [background:var(--lens-glass)] shadow-[inset_0_1px_0_var(--lens-rim),inset_0_-1px_0_var(--lens-rim),inset_0_3px_7px_rgb(var(--shadow-ink)/0.16),inset_1px_0_1px_rgb(255_80_150/0.16),inset_-1px_0_1px_rgb(0_170_255/0.18),0_10px_24px_-10px_rgb(var(--shadow-ink)/0.45)]"
-            >
-              <motion.span style={{ x: copyX, width: trackW }} className="absolute -top-1.5 left-0 flex p-1.5">
-                {tabs.map((t) => (
-                  <span key={t.key} className={`${itemCls} text-hi`}>
-                    <t.Icon size={20} strokeWidth={1.75} aria-hidden />
-                    <span className="max-w-full truncate px-1">{t.label}</span>
-                  </span>
-                ))}
-              </motion.span>
+          <motion.span
+            aria-hidden
+            style={{ x, width: w, scaleX, scaleY, opacity: glass }}
+            className="motion-reduce:hidden pointer-events-none absolute bottom-1.5 left-0 top-1.5 z-20 overflow-hidden rounded-[20px] [background:var(--lens-glass)] shadow-[inset_0_1px_0_var(--lens-rim),inset_0_-1px_0_var(--lens-rim),inset_0_3px_7px_rgb(var(--shadow-ink)/0.16),inset_1px_0_1px_rgb(255_80_150/0.16),inset_-1px_0_1px_rgb(0_170_255/0.18),0_10px_24px_-10px_rgb(var(--shadow-ink)/0.45)]"
+          >
+            <motion.span style={{ x: copyX, width: trackW }} className="absolute -top-1.5 left-0 flex p-1.5">
+              {tabs.map((t) => (
+                <span key={t.key} className={`${itemCls} text-hi`}>
+                  <t.Icon size={20} strokeWidth={1.75} aria-hidden />
+                  <span className="max-w-full truncate px-1">{t.label}</span>
+                </span>
+              ))}
             </motion.span>
-          )}
+          </motion.span>
         </div>
       </nav>
     </>
