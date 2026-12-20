@@ -1,6 +1,6 @@
 # SolCleanup — launch checklist
 
-Everything in the code is done and tested. These are the steps only you can do.
+Check the final build and the hosting environment separately. Do not publish credentials.
 
 ## 1. Make fresh keys (the current ones were shared in a chat)
 
@@ -26,27 +26,29 @@ Then create a **private** repository on GitHub and push. `.env.local` is ignored
 
 | Name | Value |
 |---|---|
-| `NEXT_PUBLIC_SITE_URL` | `https://your-domain.com` |
+| `NEXT_PUBLIC_SITE_URL` | `https://solcleanup.xyz` |
 | `NEXT_PUBLIC_RPC_URL` | Helius **browser** key URL (domain-locked) |
 | `RPC_URL` | Helius **server** key URL (no lock) |
-| `SUPABASE_URL` | `https://pzvyklzgrciupnjoftnu.supabase.co` |
+| `SUPABASE_URL` | Supabase project URL |
 | `SUPABASE_SECRET_KEY` | the **new** Supabase secret key |
 | `RATE_LIMIT_SALT` | any long random text |
 | `NEXT_PUBLIC_X_URL` / `NEXT_PUBLIC_GITHUB_URL` | optional footer links |
 
-4. Deploy, then add your domain under *Settings → Domains*. Add that same domain to the Helius browser key's allowed list.
+4. Confirm the Supabase migrations are applied. If you use the admin dashboard, set `ADMIN_WALLETS` and `ADMIN_SESSION_SECRET` as described in `.env.example`.
+5. Add the domain under *Settings → Domains* and allow that domain on the Helius browser key.
+6. Run `npm ci`, `npm run typecheck`, `npm run test:discover`, `npm run build` and `npm run check:release` with the production configuration.
+7. For missing token receiving accounts, connect the fee wallet in **App → Set up reward fee accounts**. Review the account deposits and approve only the intended setup. Rerun the release check.
 
-## 4. Test with real money (small)
+## 4. Verify the release
 
-On the live site, with your own wallet:
-1. Close a few **empty** accounts. Check the transaction on Solscan: rent back to you, 8% to the fee wallet.
-2. **Burn** one dust token. Confirm the burn card appears first.
-3. Open your **Rewards** page, create a code, open your link in another browser with a second wallet, and claim. Check that 25% of the fee lands in the first wallet and that the claim appears on Rewards.
-4. Open **Portfolio**: the claims should be listed and charted.
+1. Verify that a read-only wallet check and a mint link work from the public domain.
+2. Check the review screen and simulation before signing. The service fee is 3.5% on rent, protocol rewards and standalone stranded SOL. Swap proceeds have a separate 3% fee.
+3. Exercise permanent burn warnings in the development demo. No live burn is needed for this check.
+4. Check existing claims in **Portfolio** and the configured referral share in **Rewards**.
 
 ## 5. Keep an eye on
 
-- The **fee wallet** must hold at least 0.001 SOL (it does now).
+- Keep enough SOL in the fee wallet for any new receiving accounts and network fees.
 - **Supabase** free plan pauses after a week of no activity. Upgrade, or visit the dashboard, before that happens.
 - **Helius** usage in its dashboard, when traffic grows.
 
@@ -54,4 +56,3 @@ On the live site, with your own wallet:
 
 - The fee is part of a transaction built in the user's browser. Someone editing the site's code locally could leave it out. This is true of every non-custodial cleaner.
 - A user can refer themselves from a second wallet and get 25% of the fee back.
-- `npm audit` lists `sharp` (unused: image optimisation is off) and `bigint-buffer` (inside Solana's token library, no fix available). Neither is reachable in this app.
