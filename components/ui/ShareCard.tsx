@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowUpRight, Copy, Download, Loader2, LockKeyhole, Share2 } from "lucide-react";
+import { ArrowUpRight, Copy, Download, ImagePlus, Loader2, LockKeyhole, Share2, Trash2 } from "lucide-react";
 import { formatSol, plural } from "@/lib/format";
 import type { CardFigures, CardStyle } from "@/lib/shareCard";
 import { Button, buttonClass } from "./Button";
@@ -17,7 +17,91 @@ const styles: LensOption<CardStyle>[] = [
 ];
 const filename = "solcleanup.png";
 
-function CardPreview({ amount, detail, portfolio, style }: CardFigures & { style: CardStyle }) {
+type CardProps = CardFigures & { demo: boolean };
+
+function CardEditor({ initialStyle, ...figures }: CardProps & { initialStyle: CardStyle }) {
+  const [style, setStyle] = useState(initialStyle);
+  const [photo, setPhoto] = useState<{ bitmap: ImageBitmap; id: number } | null>(null);
+  const [emblem, setEmblem] = useState(false);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+  const request = useRef(0);
+
+  // Release decoded pixels on replacement or dismissal. A slow decode must
+  // never replace a more recent choice or survive the modal closing.
+  useEffect(() => () => { request.current++; }, []);
+  useEffect(() => () => { photo?.bitmap.close(); }, [photo]);
+
+  async function choose(file?: File) {
+    if (!file) return;
+    if (!/^image\/(jpeg|png|webp|avif|gif)$/.test(file.type)) {
+      setError("Choose a JPG, PNG, WebP, AVIF or GIF image.");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      setError("Choose an image up to 20 MB.");
+      return;
+    }
+    const id = ++request.current;
+    setLoading(true);
+    setError("");
+    try {
+      const bitmap = await createImageBitmap(file);
+      if (request.current !== id) bitmap.close();
+      else setPhoto({ bitmap, id });
+    } catch {
+      if (request.current === id) setError("Couldn’t open this image. Try another file.");
+    } finally {
+      if (request.current === id) setLoading(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <LensTabs label="Card style" options={styles} value={style} onChange={setStyle} />
+        <div className="flex items-center gap-1">
+          <input ref={picker} type="file" hidden tabIndex={-1} disabled={loading}
+            accept="image/jpeg,image/png,image/webp,image/avif,image/gif"
+            onChange={(event) => {
+              void choose(event.currentTarget.files?.[0]);
+              event.currentTarget.value = "";
+            }} />
+          <Button size="sm" className="max-[420px]:px-2" disabled={loading} onClick={() => picker.current?.click()}>
+            <ImagePlus size={15} className="max-[420px]:hidden" aria-hidden />
+            {photo ? "Change" : "Background"}
+          </Button>
+          {photo && <Button size="sm" variant="ghost" className="px-2" disabled={loading}
+            title="Remove background" aria-label="Remove background"
+            onClick={() => { setPhoto(null); setEmblem(false); setError(""); }}>
+            <Trash2 size={15} aria-hidden />
+          </Button>}
+        </div>
+      </div>
+      {error && <p className="mb-3 text-14 text-danger" role="alert">{error}</p>}
+      {photo && <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-12 text-mid">
+        <label className="flex cursor-pointer items-center gap-2">
+          <input type="checkbox" className="accent-[var(--accent-ink)]" checked={emblem} onChange={(e) => setEmblem(e.target.checked)} />
+          Show Solana emblem
+        </label>
+        <span className="text-meta">Processed on this device</span>
+      </div>}
+      {loading ? (
+        <div role="status" className="flex aspect-video items-center justify-center rounded-xl bg-overlay text-14 text-mid">
+          Loading background…
+        </div>
+      ) : (
+        <CardPreview key={`${style}-${figures.amount}-${figures.detail}-${photo?.id}-${emblem}`}
+          {...figures} style={style} photo={photo?.bitmap} emblem={!photo || emblem} />
+      )}
+    </>
+  );
+}
+
+function CardPreview({ amount, detail, portfolio, style, demo, photo, emblem }: CardProps & {
+  style: CardStyle; photo?: ImageBitmap; emblem: boolean;
+}) {
   const [image, setImage] = useState<{ url: string; file: File; shareable: boolean } | null>(null);
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
@@ -28,7 +112,7 @@ function CardPreview({ amount, detail, portfolio, style }: CardFigures & { style
     let cancelled = false;
     let url: string | undefined;
     import("@/lib/shareCard")
-      .then(({ renderShareCard }) => cancelled ? null : renderShareCard({ amount, detail, portfolio }, style))
+      .then(({ renderShareCard }) => cancelled ? null : renderShareCard({ amount, detail, portfolio }, style, photo, emblem))
       .then((blob) => {
         if (cancelled || !blob) return;
         const file = new File([blob], filename, { type: "image/png" });
@@ -40,9 +124,10 @@ function CardPreview({ amount, detail, portfolio, style }: CardFigures & { style
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [amount, detail, portfolio, style, attempt]);
+  }, [amount, detail, portfolio, style, photo, emblem, attempt]);
 
-  const caption = `I reclaimed ${amount} SOL${portfolio ? " in total" : ""} with SolCleanup.`;
+  const caption = demo ? `I tried a simulated ${amount} SOL claim with SolCleanup.` :
+    `I reclaimed ${amount} SOL${portfolio ? " in total" : ""} with SolCleanup.`;
   const post = new URLSearchParams({ text: caption, url: process.env.NEXT_PUBLIC_SITE_URL || "https://solcleanup.xyz" });
   const canCopy = typeof ClipboardItem !== "undefined" && !!navigator.clipboard?.write;
   const download = <><Download size={16} aria-hidden /> Download PNG</>;
@@ -88,7 +173,8 @@ function CardPreview({ amount, detail, portfolio, style }: CardFigures & { style
       </div>
       <p className="mt-3 flex items-center justify-center gap-2 text-center text-12 text-meta">
         <LockKeyhole size={14} className="shrink-0" aria-hidden />
-        No wallet address or transaction IDs
+        {photo ? "Check your photo for private details before sharing" : "No wallet address or transaction IDs"}
+        <span className="max-sm:hidden">· 1600 × 900 PNG</span>
       </p>
       <div className="mt-4 flex flex-wrap justify-center gap-2 sm:mt-6">
         {image?.shareable && (
@@ -121,13 +207,15 @@ function CardPreview({ amount, detail, portfolio, style }: CardFigures & { style
   );
 }
 
-export function ShareCard({ lamports, count, portfolio = false }: { lamports: number; count: number; portfolio?: boolean }) {
+export function ShareCard({ lamports, count, portfolio = false, demo = false }: {
+  lamports: number; count: number; portfolio?: boolean; demo?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [style, setStyle] = useState<CardStyle>("paper");
   const close = useCallback(() => setOpen(false), []);
   if (!Number.isFinite(lamports) || lamports <= 0 || count <= 0) return null;
   const amount = formatSol(lamports, lamports < 50_000 ? 9 : 4);
-  const detail = portfolio ? plural(count, "claim") : plural(count, "confirmed transaction");
+  const detail = portfolio ? plural(count, "claim") : plural(count, demo ? "simulated transaction" : "confirmed transaction");
 
   return (
     <>
@@ -146,11 +234,7 @@ export function ShareCard({ lamports, count, portfolio = false }: { lamports: nu
       {open && createPortal(
         <div data-lenis-prevent>
           <Modal open wide title={portfolio ? "Share your total" : "Share your claim"} onClose={close}>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-              <LensTabs label="Card style" options={styles} value={style} onChange={setStyle} />
-              <span className="text-12 text-meta max-sm:hidden">1600 × 900 PNG</span>
-            </div>
-            <CardPreview key={`${style}-${amount}-${detail}`} amount={amount} detail={detail} portfolio={portfolio} style={style} />
+            <CardEditor initialStyle={style} amount={amount} detail={detail} portfolio={portfolio} demo={demo} />
           </Modal>
         </div>,
         document.body,
