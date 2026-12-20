@@ -22,6 +22,7 @@ const ALLOWED = new Set([
   "sendTransaction",
   "getSignatureStatuses",
   "getTransaction",
+  "getSignaturesForAddress",
   "getBlockHeight",
   "getAccountInfo",
   // DAS (compressed NFTs). The public RPC doesn't serve these; they fail cleanly and cNFTs are skipped.
