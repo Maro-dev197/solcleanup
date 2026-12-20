@@ -207,15 +207,17 @@ function CardPreview({ amount, detail, portfolio, style, demo, photo, emblem }: 
   );
 }
 
-export function ShareCard({ lamports, count, portfolio = false, demo = false }: {
-  lamports: number; count: number; portfolio?: boolean; demo?: boolean;
+export function ShareCard({ lamports, count, portfolio = false, demo = false, limited = false }: {
+  lamports: number; count: number; portfolio?: boolean; demo?: boolean; limited?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [style, setStyle] = useState<CardStyle>("paper");
   const close = useCallback(() => setOpen(false), []);
   if (!Number.isFinite(lamports) || lamports <= 0 || count <= 0) return null;
   const amount = formatSol(lamports, lamports < 50_000 ? 9 : 4);
-  const detail = portfolio ? plural(count, "claim") : plural(count, demo ? "simulated transaction" : "confirmed transaction");
+  const detail = portfolio
+    ? limited ? "From " + plural(count, "transaction") : plural(count, "claim")
+    : plural(count, demo ? "simulated transaction" : "confirmed transaction");
 
   return (
     <>
@@ -234,7 +236,8 @@ export function ShareCard({ lamports, count, portfolio = false, demo = false }: 
       {open && createPortal(
         <div data-lenis-prevent>
           <Modal open wide title={portfolio ? "Share your total" : "Share your claim"} onClose={close}>
-            <CardEditor initialStyle={style} amount={amount} detail={detail} portfolio={portfolio} demo={demo} />
+            {/* A snapshot can be shared without claiming it's the all-time total. */}
+            <CardEditor initialStyle={style} amount={amount} detail={detail} portfolio={portfolio && !limited} demo={demo} />
           </Modal>
         </div>,
         document.body,
