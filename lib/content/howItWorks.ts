@@ -1,30 +1,45 @@
-/**
- * The three steps on /how-it-works. One array feeds the visible page and the
- * HowTo structured data, so they can't drift. Numbers come from lib/config.
- */
-import { FEE_PERCENT_LABEL, MAX_CLOSES_PER_TX, VALUE_THRESHOLD_USD } from "@/lib/config";
+import { swapRule } from "@/lib/cleanup";
+import { FEE_PERCENT_LABEL, SWAP_LIMIT, SWAP_PERCENT_LABEL, VALUE_THRESHOLD_USD } from "@/lib/config";
 
 export interface HowStep {
+  id: string;
   title: string;
   text: string;
-  /** Short facts shown under the step on the page (not in the structured data). */
   details: string[];
 }
 
 export const HOW_STEPS: HowStep[] = [
   {
+    id: "scan",
     title: "Scan",
-    text: `SolCleanup reads every account your wallet owns under both Solana token programs, then checks each token's price and settings. Accounts holding zero tokens are marked Empty and picked for you. Balances worth under $${VALUE_THRESHOLD_USD} can be burned and closed, but only if you pick them. Anything worth $${VALUE_THRESHOLD_USD} or more, tokens with no price, NFTs, LP and staking tokens are never picked for you, and accounts that can't be closed safely can't be selected at all.`,
-    details: ["Read-only: nothing to sign yet", "Works for any address, without connecting", "Prices come from Jupiter, by public mint address only"],
+    text: "Paste a public Solana address to check it without connecting or signing. The estimate includes refundable rent, rewards with known prices, extra SOL and any unlocked inactive stake. Each refund counts once.",
+    details: [
+      "Rewards Finder checks Pump.fun and PumpSwap cashback, trading incentives and creator fees, plus Orca Whirlpools and Kamino farms.",
+      "Look for Raydium CLMM fees, farm rewards and LaunchLab creator fees. Meteora checks DAMM v2 and DLMM positions.",
+      "Stranded SOL is the excess above the rent minimum. Check a token account, mint or multisig directly to see who can recover it.",
+      "Inactive stake includes your original deposit. Withdrawing it closes that stake account.",
+    ],
   },
   {
+    id: "review",
     title: "Review",
-    text: `Before your wallet opens, you see exactly what you get: the rent, the ${FEE_PERCENT_LABEL} service fee, the estimated network fee and the net amount. The selected accounts are read again to confirm nothing changed, and every transaction is simulated against the live chain.`,
-    details: ["Empty accounts must still hold zero", "Tokens you chose to burn must still hold the balance you saw", "A transaction that fails simulation never reaches your wallet"],
+    text: "Connect the same wallet in App. Ready groups eligible rewards and empty accounts. Uncheck anything you want to keep. You receive rewards in their original tokens and your liquidity stays in place.",
+    details: [
+      `SolCleanup takes ${FEE_PERCENT_LABEL} of each reviewed reward in the asset you claim. Check the fee and net amount before signing. Inactive stake withdrawals are exempt.`,
+      `Open Stranded SOL separately as the token owner or mint authority. The account stays open. SolCleanup charges ${FEE_PERCENT_LABEL} of the excess you recover.`,
+      `Sweep & Swap also works from Burn. ${swapRule} Choose up to ${SWAP_LIMIT} balances. Try changing the two selections in the example.`,
+      `Each sale uses the full balance and its own Jupiter quote. The swap fee is ${SWAP_PERCENT_LABEL} and the rent fee is ${FEE_PERCENT_LABEL} on the original account. A successful sale also returns that account’s rent.`,
+      `A missing or failed route leaves the tokens in your wallet. Balances worth $${VALUE_THRESHOLD_USD} or more, unpriced tokens, NFTs, LP and staking tokens are never picked for you. Burns require confirmation and are permanent.`,
+    ],
   },
   {
-    title: "Sign once",
-    text: `Accounts close in transactions of up to ${MAX_CLOSES_PER_TX}. The fee is paid inside the same transaction as the closes, so it can only be paid if they succeed. One approval covers every transaction, and each one links to Solscan when it lands.`,
-    details: ["The rent goes straight to your wallet", "No token approvals, no transfers of your tokens", "All instructions succeed together, or none do"],
+    id: "sign",
+    title: "Sign in your wallet",
+    text: "Slide to review your selection. SolCleanup rechecks balances and simulates each transaction. If your wallet supports batch signing, you can approve rewards, rent refunds and swaps in one request. Other wallets ask one at a time.",
+    details: [
+      "Transactions confirm separately. If a later step fails, earlier confirmations still count. Check your receipts on Solscan before retrying.",
+      "After a swap, choose Check for more rent to find other refundable accounts.",
+      "Open Share card to try Paper, Blue or Ink, or add your own background. Copy, download or share the PNG without your wallet address or transaction IDs.",
+    ],
   },
 ];
