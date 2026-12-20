@@ -10,6 +10,7 @@
  * Every figure on the sheet is an example, labelled as one, computed from the
  * same constants the transaction builder uses.
  */
+import Link from "next/link";
 import { ArrowRight, ArrowUpRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useReducedMotion } from "framer-motion";
@@ -25,11 +26,16 @@ import {
   PRIORITY_FEE_MAX,
   PRIORITY_FEE_MIN,
   PRIORITY_FEE_PERCENTILE,
+  SWAP_LIMIT,
+  SWAP_PERCENT_LABEL,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   VALUE_THRESHOLD_USD,
   solscanAccount,
 } from "@/lib/config";
+import { swapRule } from "@/lib/cleanup";
+import { recoveryQuote } from "@/lib/excess";
+import { ApprovalFlow } from "./ApprovalFlow";
 import { LEGACY_TOKEN_ACCOUNT_RENT } from "@/lib/content/rent";
 import { ApprovalSheet, Marker, type SectionId, type SheetRow } from "./ApprovalSheet";
 
@@ -42,6 +48,7 @@ const EX_FEE = Math.floor((EX_RENT * FEE_BPS) / 10_000);
 const EX_PRIORITY = 6_000; // an example priority fee for one transaction
 const EX_NETWORK = LAMPORTS_PER_SIGNATURE + EX_PRIORITY;
 const EX_NET = EX_RENT - EX_FEE - EX_NETWORK;
+const EX_RECOVERY = recoveryQuote(3_000_000);
 
 const sol = (lamports: number, digits = 5) => (lamports / 1e9).toFixed(digits);
 const lam = (n: number) => n.toLocaleString("en-US");
@@ -49,11 +56,14 @@ const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 
 const SECTIONS: { id: SectionId; n: number; title: string }[] = [
   { id: "read", n: 1, title: "What the scan reads" },
-  { id: "close", n: 2, title: "What gets closed, and what never does" },
-  { id: "checks", n: 3, title: "Checked again before your wallet opens" },
-  { id: "anatomy", n: 4, title: "Every instruction, in order" },
-  { id: "fees", n: 5, title: `The ${FEE_PERCENT_LABEL} fee` },
-  { id: "privacy", n: 6, title: "What leaves your browser" },
+  { id: "close", n: 2, title: "What gets selected" },
+  { id: "rewards", n: 3, title: "Rewards Finder" },
+  { id: "stranded", n: 4, title: "Stranded SOL" },
+  { id: "sweep", n: 5, title: "Sweep & Swap" },
+  { id: "checks", n: 6, title: "One approval for multiple transactions" },
+  { id: "anatomy", n: 7, title: "Inside an account closure" },
+  { id: "fees", n: 8, title: "Service and network fees" },
+  { id: "privacy", n: 9, title: "Privacy and share cards" },
 ];
 
 /** The sheet's lines for `count` closed accounts: the opening builds them up live. */
@@ -67,10 +77,10 @@ const figures = (count: number) => {
 const rowsFor = (count: number): SheetRow[] => [
   { id: "close", section: "close", also: ["anatomy"], n: 2, label: `Close account × ${count}`, value: "→ your wallet" },
   { id: "burn", section: "close", also: ["anatomy"], n: 2, label: "Burn", value: "only tokens you pick" },
-  { id: "sim", section: "checks", n: 3, label: "Simulation", value: "no errors" },
-  { id: "budget", section: "anatomy", n: 4, label: "Compute budget", value: "2 instructions" },
-  { id: "fee", section: "fees", also: ["anatomy"], n: 5, label: `Transfer ${sol(figures(count).fee)} SOL`, value: `→ ${short(FEE_WALLET)}`, mono: true },
-  { id: "network", section: "fees", n: 5, label: "Network fee", value: `${sol(figures(count).network, 6)} SOL`, mono: true },
+  { id: "sim", section: "checks", n: 6, label: "Simulation", value: "no errors" },
+  { id: "budget", section: "anatomy", n: 7, label: "Compute budget", value: "2 instructions" },
+  { id: "fee", section: "fees", also: ["anatomy"], n: 8, label: `Transfer ${sol(figures(count).fee)} SOL`, value: `→ ${short(FEE_WALLET)}`, mono: true },
+  { id: "network", section: "fees", n: 8, label: "Network fee", value: `${sol(figures(count).network, 6)} SOL`, mono: true },
 ];
 
 /* ---------- scroll spy ---------- */
@@ -80,16 +90,28 @@ function useActiveSection() {
   useEffect(() => {
     const els = SECTIONS.map((s) => document.getElementById(s.id)).filter((e): e is HTMLElement => !!e);
     const seen = new Map<string, boolean>();
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) seen.set(e.target.id, e.isIntersecting);
-        const first = SECTIONS.find((s) => seen.get(s.id));
-        setActive(first ? first.id : null);
-      },
-      { rootMargin: "-30% 0px -55% 0px" },
-    );
-    els.forEach((e) => io.observe(e));
-    return () => io.disconnect();
+    // IntersectionObserver percentage margins are based on width, even vertically.
+    let io: IntersectionObserver;
+    const watch = () => {
+      io?.disconnect();
+      seen.clear();
+      const h = window.innerHeight;
+      io = new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) seen.set(e.target.id, e.isIntersecting);
+          const first = SECTIONS.find((s) => seen.get(s.id));
+          setActive(first ? first.id : null);
+        },
+        { rootMargin: `-${h * 0.3}px 0px -${h * 0.55}px 0px` },
+      );
+      els.forEach((e) => io.observe(e));
+    };
+    watch();
+    window.addEventListener("resize", watch);
+    return () => {
+      io.disconnect();
+      window.removeEventListener("resize", watch);
+    };
   }, []);
   return active;
 }
@@ -263,7 +285,7 @@ function Section({ id, children, wallet }: { id: SectionId; children: ReactNode;
   );
 }
 
-const Code = ({ children }: { children: ReactNode }) => <code className="rounded bg-overlay px-1.5 py-0.5 font-mono text-14 text-hi">{children}</code>;
+const Code = ({ children }: { children: ReactNode }) => <code className="break-all rounded bg-overlay px-1.5 py-0.5 font-mono text-14 text-hi">{children}</code>;
 
 /* ---------- page ---------- */
 
@@ -337,8 +359,7 @@ export function DocsView() {
             <div>
               <h1 className="display max-w-[11ch] text-48 font-medium text-hi md:text-72 xl:max-w-none xl:text-[60px]">Everything your wallet will show you.</h1>
               <p className="mt-6 max-w-[46ch] text-20 leading-8 text-mid">
-                This is an example of the approval screen for a SolCleanup claim. Every line on it is explained below, so you can check
-                it against your own wallet before you sign.
+                Follow an example rent refund, then see how to claim rewards, recover stranded SOL and swap small balances in one wallet request.
               </p>
               {/* Phones and tablets: the sheet sits here, once, before the contents. */}
               <div className="mt-8 max-w-[420px] lg:hidden">
@@ -392,9 +413,9 @@ export function DocsView() {
           <main id="main" className="mt-24 lg:mt-16">
             <Section id="read" wallet={{ label: "Balance change", value: `+${sol(EX_NET)} SOL` , mono: true }}>
               <p>
-                The balance change your wallet shows is the rent locked in the accounts you picked, minus the fees below. To find those
-                accounts, the app calls <Code>getParsedTokenAccountsByOwner</Code> once for each Solana token program, then reads every
-                mint those accounts point to.
+                Paste a public address into Scan. You can check a wallet without connecting or signing.
+                SolCleanup reads accounts under both token programs, checks their mints and looks for rewards and stranded SOL.
+                The example here shows only the refund from closing {EX_COUNT} empty accounts.
               </p>
               <Table
                 head={["Token program", "Address"]}
@@ -405,69 +426,120 @@ export function DocsView() {
                 ]}
               />
               <p>
-                It also looks for your pump.fun and PumpSwap reward accounts. Prices and token names come from Jupiter, and only for
-                mints that matter: empty accounts and anything with a balance.
+                The scan total estimates the SOL value of net empty-account refunds, additional stranded SOL, priced rewards
+                and unlocked inactive stake. Any excess already in a refund counts once. Unpriced rewards appear separately.
+                Your final return depends on what you select, current prices, network costs and any new account deposits.
               </p>
               <p>
-                Each account returns exactly the SOL it holds. Solana has lowered its rent over time, so accounts opened recently hold
-                less than older ones. The example uses {sol(EX_RENT_EACH)} SOL per account, what older accounts hold.
+                For example, a USDC payout contributes to the SOL estimate, but arrives as USDC. Wrapped SOL stays wrapped.
+                The estimate excludes optional sales and burns.
               </p>
             </Section>
 
             <Section id="close" wallet={{ label: `Close account × ${EX_COUNT}`, value: "→ your wallet" }}>
               <p>
-                Every account gets exactly one outcome. The risky cases are decided first, so an account you might want to keep never
-                looks like an empty one.
+                Connect the same wallet in App. Open Ready to see eligible empty accounts and rewards selected together.
+                Uncheck any item to leave it out. Accounts needed to receive rewards stay open.
               </p>
               <Table
-                head={["Account", "What happens", "Picked for you?"]}
+                head={["Selection", "What happens"]}
                 rows={[
-                  ["Balance is exactly 0", "Closed. The rent comes back to your wallet.", "Yes. The only kind picked by default."],
-                  [
-                    `Priced balance under $${VALUE_THRESHOLD_USD}`,
-                    "Burn: the exact balance is burned, then the account is closed. You confirm every burn by name.",
-                    "No, you pick it.",
-                  ],
-                  [
-                    `Worth $${VALUE_THRESHOLD_USD} or more, no price found, NFTs, LP and liquid-staking tokens`,
-                    "Marked in the list. You can still pick them one by one to burn and close.",
-                    "Never.",
-                  ],
-                  [
-                    "Token-2022 account holding withheld transfer fees",
-                    "Those fees belong to the token, not to you. They are moved to the mint first, then the account is closed.",
-                    "Same rules as above.",
-                  ],
-                  ["pump.fun or PumpSwap reward account", "Closed only when nothing is left to claim in it.", "Yes, when it's empty."],
-                  [
-                    "Frozen, closable by another wallet, confidential balance, unverifiable mint, wrapped SOL with a balance",
-                    "Never closed. Frozen accounts are hidden from the list; the others can't be selected.",
-                    "Never.",
-                  ],
+                  ["Empty account", "Closing it returns the SOL it holds. The balance varies with the account’s size and when it opened."],
+                  ["Reward", "Collect the payout in its original currency. An empty Pump.fun or PumpSwap rewards account can also return rent."],
+                  ["Swap to SOL", "Selecting an eligible balance in Burn sends it to swap review. You can also choose it in Sweep & Swap."],
+                  ["Burn", "Review the name and amount before confirming a permanent burn. A compressed NFT has no individual token account rent."],
+                  ["Protected", `Balances worth $${VALUE_THRESHOLD_USD} or more, unknown prices, NFTs, LP tokens and liquid staking tokens require individual attention. An unknown price can still mean real value.`],
+                  ["Unavailable", "Frozen accounts, unverifiable mints, confidential balances, another wallet’s close authority or a wrapped SOL balance can prevent closure."],
                 ]}
               />
             </Section>
 
+            <Section id="rewards" wallet={{ label: "Reward payout", value: "SOL or tokens" }}>
+              <p>
+                Open Rewards to see each protocol and the amounts found. For example, select Raydium fees and a Meteora reward
+                alongside an empty account, then slide to review all three. Collecting the rewards leaves your liquidity in place.
+              </p>
+              <Table
+                head={["Source", "What you can collect"]}
+                rows={[
+                  ["Pump.fun", "SOL and USDC cashback, trading incentives and direct creator fees."],
+                  ["PumpSwap", "Wrapped SOL cashback, trading incentives and direct creator fees in wrapped SOL or USDC."],
+                  ["Raydium", "CLMM trading fees and liquidity rewards, V3, V5 and V6 farm harvests, and LaunchLab creator fees in wrapped SOL or USDC."],
+                  ["Meteora", "DAMM v2 trading fees and farming rewards. DLMM V2 trading fees and liquidity mining rewards on positions you own. Wide positions can take several transactions."],
+                  ["Orca", "Trading fees and incentives from standard Whirlpool positions. Bundled positions are excluded."],
+                  ["Kamino", "Farm and lending incentives, including eligible delegated positions. Your deposits and loans stay in place."],
+                ]}
+              />
+              <p>
+                A partial result means a check could not finish. Try scanning again if a protocol is unavailable.
+                Shared creator fees, fees assigned to another wallet and off-chain airdrops are outside these checks.
+              </p>
+              <p>
+                <strong className="font-medium text-hi">Inactive stake includes your principal.</strong> Review it separately.
+                A full withdrawal closes the unlocked stake account. Active and locked stake stay in place.
+              </p>
+            </Section>
+
+            <Section id="stranded" wallet={{ label: "Recover excess SOL", value: "Account stays open" }}>
+              <p>
+                SOL sent to a token account or mint can leave it above its minimum rent balance. For example, if an account holds
+                0.005 SOL and needs 0.002 SOL to stay open, the excess is 0.003 SOL. The {FEE_PERCENT_LABEL} recovery fee
+                is {sol(Number(EX_RECOVERY.fee), 6)} SOL, leaving {sol(Number(EX_RECOVERY.net), 6)} SOL before network costs.
+              </p>
+              <p>
+                Scan checks your token accounts and the mints they reference where you hold mint authority. You can also paste
+                a mint, token account or SPL multisig address directly to check its balance and authority.
+              </p>
+              <p>
+                Open Stranded SOL in App as the token owner or mint authority. <Code>WithdrawExcessLamports</Code> returns the
+                excess to your wallet and leaves the tokens untouched. Closing an empty account already returns the excess.
+                Wrapped SOL is excluded. Multisig and program-controlled sources are read-only.
+              </p>
+            </Section>
+
+            <Section id="sweep" wallet={{ label: "Sell selected balances", value: "Receive SOL" }}>
+              <p>
+                {swapRule} Select up to {SWAP_LIMIT} eligible balances at a time. The same rules apply when you select a token in Burn.
+              </p>
+              <Table
+                head={["Example selection", "What you review"]}
+                rows={[
+                  ["One $0.06 balance", "It stays in your wallet until you select another eligible balance."],
+                  ["Two $0.06 balances", "Both qualify. Each gets its own Jupiter quote and transaction."],
+                  ["One $0.10 balance", "It qualifies on its own. Review the full amount to sell and the minimum SOL output."],
+                ]}
+              />
+              <p>
+                Each sale uses the full selected balance and a 0.5% slippage limit. If there’s no supported route or the minimum
+                proceeds won’t cover the network cost, the tokens stay in your wallet. An expired quote needs a fresh review.
+                A failed swap never triggers a burn.
+              </p>
+              <p>
+                The same transaction closes the original account and returns its rent along with the temporary deposits.
+                Choose <strong className="font-medium text-hi">Check for more rent</strong> on the result screen to find other eligible accounts.
+              </p>
+            </Section>
+
             <Section id="checks" wallet={{ label: "Simulation", value: "no errors" }}>
-              <p>Right before your wallet opens, SolCleanup checks everything again against the live chain:</p>
-              <ol className="space-y-3">
-                {[
-                  "Each selected account is re-read. Empty ones must still hold zero; tokens you chose to burn must still hold exactly the balance you saw.",
-                  "Each transaction is simulated. One that fails is shown with its decoded error and never reaches your wallet.",
-                  "The compute limit is taken from that simulation, so you don't pay for space you don't use.",
-                ].map((t, i) => (
-                  <li key={t} className="flex gap-4">
-                    <span className="mt-0.5 font-mono text-14 text-accent-ink tnum">{String.fromCharCode(97 + i)}.</span>
-                    <span className="max-w-[64ch]">{t}</span>
-                  </li>
-                ))}
-              </ol>
+              <p>
+                Slide to review your selection. Check the payouts, any full balances being sold and the names of any tokens
+                you intend to burn. SolCleanup rechecks balances and simulates the transactions before requesting signatures.
+              </p>
+              <ApprovalFlow />
+              <p>
+                Wallets that support <Code>signAllTransactions</Code> can receive the group in one signing request.
+                Your wallet controls how many prompts you see. Without batch signing, approve each transaction in turn.
+              </p>
+              <p>
+                Signed transactions are submitted in order and confirm separately. If you decline or a step fails, earlier
+                confirmations still count. Check wallet activity or Solscan before retrying, then rescan for remaining items.
+              </p>
             </Section>
 
             <Section id="anatomy" wallet={{ label: "Compute budget", value: "2 instructions" }}>
               <p>
-                Selected accounts are grouped into versioned (v0) transactions of at most {MAX_CLOSES_PER_TX} closes, which keeps each
-                one under Solana&apos;s 1,232-byte limit. Every transaction contains, in this order:
+                SolCleanup groups up to {MAX_CLOSES_PER_TX} account closures in a versioned transaction.
+                These are the instructions you may see for rent recovery. Rewards and swaps add instructions from their own programs.
               </p>
               <Table
                 head={["Program", "Instruction", "What it does"]}
@@ -479,30 +551,44 @@ export function DocsView() {
                     "setComputeUnitPrice",
                     `Your RPC's "high" estimate, else p${Math.round(PRIORITY_FEE_PERCENTILE * 100)} of recent fees, kept between ${lam(PRIORITY_FEE_MIN)} and ${lam(PRIORITY_FEE_MAX)} µ-lamports.`,
                   ],
-                  ["Token", "burnChecked", "Only for tokens you chose to burn: exactly the scanned balance."],
-                  ["Token-2022", "harvestWithheldTokensToMint", "Only if the account holds withheld transfer fees: moves them to the mint."],
-                  ["Token", "closeAccount", "Closes the account. Rent → your wallet; the authority is you."],
-                  ["pump.fun", "close_user_volume_accumulator", "Your pump.fun reward account, only with nothing left to claim."],
-                  ["System", "transfer", `The ${FEE_PERCENT_LABEL} fee: your wallet → the fee wallet.`],
+                  ["Token", "burnChecked", "Burns exactly the balance you confirmed."],
+                  ["Token-2022", "harvestWithheldTokensToMint", "Moves any withheld transfer fees to the mint before closing."],
+                  ["Token", "closeAccount", "Closes your account and returns rent to your wallet."],
+                  ["Pump.fun or PumpSwap", "close_user_volume_accumulator", "Closes an empty rewards account."],
+                  ["System", "transfer", `Transfers ${FEE_PERCENT_LABEL} of recovered rent to the fee wallet.`],
                 ]}
               />
-              <p>All instructions succeed together, or none of them do.</p>
+              <p>Within one transaction, the instructions succeed together or their changes roll back.</p>
             </Section>
 
             <Section id="fees" wallet={{ label: `Transfer ${sol(EX_FEE)} SOL`, value: `→ ${short(FEE_WALLET)}` , mono: true }}>
               <p>
-                The service fee is {FEE_PERCENT_LABEL} ({FEE_BPS} basis points) of the rent each transaction returns, rounded down to the
-                lamport:
+                SolCleanup takes {FEE_PERCENT_LABEL} of each reviewed reward, including cashback, trading fees, creator fees
+                and farm incentives. The fee is paid in the same asset and rounded down to its smallest unit.
+                The review shows the fee before you sign. Inactive stake withdrawals are exempt.
+              </p>
+              <p>
+                If SolCleanup cannot receive a token yet, the affected claim is paused. Other claims remain available.
+                You only fund receiving accounts for your own wallet.
+              </p>
+              <p>
+                Sweep & Swap charges {SWAP_PERCENT_LABEL} once per swap. Jupiter includes it in the quote or SolCleanup deducts it
+                from the minimum SOL output. The rent fee applies only to the original account. For a separate stranded SOL
+                withdrawal, SolCleanup charges {FEE_PERCENT_LABEL} of the excess, rounded down to the nearest lamport.
+                Excess returned by closing an account carries no additional recovery fee.
+              </p>
+              <p>
+                The rent fee is {FEE_PERCENT_LABEL} of the rent returned, rounded down to the lamport. Here’s the calculation
+                for the {EX_COUNT} empty accounts in the example.
               </p>
               <div className="mt-6 rounded-2xl border border-line bg-raised p-5 font-mono text-14 leading-7 text-hi">
                 <p>fee = floor(rent returned × {FEE_BPS} / 10,000)</p>
                 <p className="text-meta">
-                  example: floor({lam(EX_RENT)} × {FEE_BPS} / 10,000) = {lam(EX_FEE)} lamports = {sol(EX_FEE)} SOL
+                  floor({lam(EX_RENT)} × {FEE_BPS} / 10,000) = {lam(EX_FEE)} lamports = {sol(EX_FEE)} SOL
                 </p>
               </div>
               <p>
-                It is a transfer inside the same transaction as the closes, so it only settles if they do. It goes to the public service
-                fee wallet:
+                The rent fee goes to the public fee wallet in the same transaction and settles only if the accounts close.
               </p>
               <a
                 href={solscanAccount(FEE_WALLET)}
@@ -514,48 +600,54 @@ export function DocsView() {
                 <ArrowUpRight size={16} strokeWidth={1.75} className="shrink-0 text-meta transition-colors group-hover:text-hi" aria-hidden />
               </a>
               <p>
-                The network fee ({lam(LAMPORTS_PER_SIGNATURE)} lamports per signature plus the priority fee) goes to Solana validators,
-                not to SolCleanup.
+                Each transaction has its own network cost, even with one approval. The example uses {lam(LAMPORTS_PER_SIGNATURE)} lamports
+                per signature plus a priority fee. An on-chain failure can still cost a network fee.
+                A new account for a reward token may also require a refundable SOL deposit.
               </p>
             </Section>
 
             <Section id="privacy" wallet={{ label: "Your keys", value: "stay in your wallet" }}>
-              <p>Your private key and seed phrase are never asked for. This is everything that does leave your browser:</p>
+              <p>Your keys stay in your wallet. SolCleanup uses public addresses to check balances and prepare your selection.</p>
               <Table
                 head={["What", "Goes to", "What's in it"]}
                 rows={[
-                  ["Account reads", "The site's Solana RPC", "Your wallet address, to list your token accounts."],
+                  ["Account reads", "The site's Solana RPC", "Public wallet, account and mint addresses for balances, reward checks and simulations."],
                   ["Prices and token names", "Jupiter", "Public mint addresses only, never your wallet address."],
+                  ["Swap quotes", "Jupiter", "Token mints, the selected balance and a temporary trading address."],
                   [
                     "Completed claims",
                     "SolCleanup's stats",
-                    "Copied from the fee wallet's public history: the transaction, the wallet, the SOL returned, the fee and the number of accounts. The same data anyone can see on Solscan.",
+                    "Public transaction details from the fee wallet history, including the wallet, SOL returned, fee and account count.",
                   ],
                   [
                     "Page views",
                     "SolCleanup's stats",
                     "The page section and the country and city of your connection. No IP address, no cookie, no wallet. Not counted with Do Not Track or Global Privacy Control on.",
                   ],
-                  ["Attack-like requests", "SolCleanup's logs", "SQL injection, scans for hidden files, fake claims: logged with their IP address for 30 days so they can be blocked."],
+                  ["Attack-like requests", "SolCleanup's logs", "Suspicious requests such as fake claims are logged with their IP address for 30 days so they can be blocked."],
                 ]}
               />
-              <p>No analytics on wallet contents and no storage of what you hold.</p>
+              <p>
+                After a successful claim, open your share card. Choose Paper, Blue or Ink, or use a background image from your device.
+                The preview is generated locally. Copy, download or share the 1600 × 900 PNG. SolCleanup leaves your wallet address
+                and transaction IDs off the image.
+              </p>
             </Section>
 
-            <section aria-labelledby="close-title" className="mt-28 border-t border-line pt-12">
-              <h2 id="close-title" className="heading text-32 font-medium text-hi">
+            <section aria-labelledby="next-title" className="mt-28 border-t border-line pt-12">
+              <h2 id="next-title" className="heading text-32 font-medium text-hi">
                 Now compare it with your own wallet.
               </h2>
               <p className="mt-4 max-w-[56ch] text-16 leading-7 text-mid">
-                Scan any address without connecting, or open the app. Your wallet will show the same lines, with your numbers.
+                Scan a public address or connect your wallet in App to review your selection.
               </p>
               <div className="mt-8 flex flex-wrap gap-3">
-                <a href="/check" className="inline-flex h-11 items-center gap-2 rounded-xl bg-hi px-5 text-14 font-medium text-[var(--bg-base)] transition-opacity hover:opacity-90">
+                <Link href="/check" className="inline-flex h-11 items-center gap-2 rounded-xl bg-hi px-5 text-14 font-medium text-[var(--bg-base)] transition-opacity hover:opacity-90">
                   Check a wallet <ArrowRight size={16} strokeWidth={1.75} aria-hidden />
-                </a>
-                <a href="/app" className="inline-flex h-11 items-center rounded-xl border border-line-hover px-5 text-14 font-medium text-hi transition-colors hover:bg-overlay">
+                </Link>
+                <Link href="/app" className="inline-flex h-11 items-center rounded-xl border border-line-hover px-5 text-14 font-medium text-hi transition-colors hover:bg-overlay">
                   Open the app
-                </a>
+                </Link>
               </div>
             </section>
           </main>
@@ -599,7 +691,7 @@ function Sheet({
           href="#privacy"
           className={`flex items-center gap-2.5 rounded-xl px-2 py-2 text-12 transition-colors ${active === "privacy" ? "bg-[rgb(100_149_237/0.08)] text-hi" : "text-meta hover:text-hi"}`}
         >
-          <Marker n={6} on={active === "privacy"} />
+          <Marker n={9} on={active === "privacy"} />
           Signed in your wallet. Your keys never leave it.
         </a>
       }
