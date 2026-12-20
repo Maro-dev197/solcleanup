@@ -19,7 +19,7 @@ import { additionalActivity, readClaim, type PortfolioClaim } from "@/lib/portfo
 export type { PortfolioClaim } from "@/lib/portfolio";
 
 const PAGE = 1000;
-const HISTORY_TIMEOUT_MS = 6500;
+const HISTORY_TIMEOUT_MS = 10000;
 const WALLET_CACHE_MS = 60_000;
 const FEE_REFRESH_MS = 15_000;
 
@@ -146,12 +146,20 @@ async function readHistory(wallet: PublicKey, previous: PortfolioClaim[]): Promi
   const deadline = AbortSignal.timeout(HISTORY_TIMEOUT_MS);
   let publicFallback = false;
   const c = portfolioConnection(deadline, () => { publicFallback = true; });
-  const plan = await indexedPlan(key, c, deadline).catch(() => null) ?? await chainPlan(wallet, c);
-  const known = new Map(plan.saved.map(claim => [claim.signature, claim]));
-  for (const claim of previous) if (plan.signatures.has(claim.signature)) known.set(claim.signature, claim);
-  // On public RPC the client requests indexed details in paced batches.
-  const missing = [...plan.signatures].filter(sig => !known.has(sig) ||
-    (!publicFallback && known.get(sig)?.burned == null));
+  const indexed = await indexedPlan(key, c, deadline).catch(() => null);
+  // A stale treasury cursor can force a full signature scan. Keep the
+  // wallet's indexed receipts in that case too, even on a cold instance.
+  const [plan, saved] = indexed ? [indexed, indexed.saved] as const : await Promise.all([
+    chainPlan(wallet, c),
+    snapshot(key, deadline).catch(() => null),
+  ]);
+  const known = new Map<string, PortfolioClaim>();
+  for (const claim of saved ?? []) if (plan.signatures.has(claim.signature)) known.set(claim.signature, claim);
+  for (const claim of previous) if (plan.signatures.has(claim.signature) && !known.has(claim.signature))
+    known.set(claim.signature, claim);
+  // Only discover new claims here. The details endpoint already reads the
+  // indexed transactions progressively on both private and public RPCs.
+  const missing = [...plan.signatures].filter(sig => !known.has(sig));
   const options = { maxSupportedTransactionVersion: 0, commitment: "confirmed" } as const;
   let partial = plan.partial;
   let batchSize = publicFallback ? 4 : 10;
@@ -168,7 +176,6 @@ async function readHistory(wallet: PublicKey, previous: PortfolioClaim[]): Promi
         if (!tx) { partial = true; continue; }
         const claim = readClaim(key, sig, tx);
         if (claim) known.set(sig, claim);
-        else if (known.has(sig)) partial = true;
       }
       i += group.length;
     } catch (error) {
