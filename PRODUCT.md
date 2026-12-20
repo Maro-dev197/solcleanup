@@ -22,7 +22,7 @@ Non-custodial and checkable end to end: every scan runs in the browser, every tr
 
 - User connects Phantom, Solflare or Coinbase Wallet, or checks any address read-only at /check.
 - Scan reads both token programs (SPL Token, Token-2022), prices via Jupiter, plus pump.fun / PumpSwap reward accounts.
-- Claims are batched into v0 transactions (max 15 closes each); the wallet signs one transaction per prompt.
+- Claims are batched into v0 transactions (max 15 closes each); supported wallets receive one signing request for the reviewed transactions. Each transaction confirms separately.
 - Referral links share 25% of the fee with the referrer on-chain (some partners at 40%).
 
 ## Capabilities and Constraints
@@ -40,7 +40,7 @@ Non-custodial and checkable end to end: every scan runs in the browser, every tr
 
 ## Brand Commitments
 
-- Name: SolCleanup. Socials: X @solcleanupp, Discord.
+- Name: SolCleanup. Socials: X @solcleanupxyz, Discord.
 - Voice: plain, exact, numbers over adjectives; no hype.
 - Never add UI, copy or docs telling users to click "Proceed anyway" or otherwise bypass a wallet warning.
 
