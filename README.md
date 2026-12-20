@@ -9,18 +9,88 @@ Live at **https://solcleanup.xyz**.
 
 ---
 
+## Scan, claim and swap
+
+Open `/check` to check a public Solana address without signing. The browser
+reads Pump.fun cashback (SOL and USDC), PumpSwap cashback (wSOL), recorded
+trading incentives, and estimated fees and rewards for standard Orca Whirlpool
+positions. Bundled positions are excluded. Orca amounts are gross estimates.
+When tick data is missing the page flags the last recorded amounts as partial.
+
+Additional sources in the same Rewards panel include
+
+- [Raydium](https://github.com/raydium-io/raydium-sdk-V2/tree/master/src/raydium) CLMM position NFTs, V3/V5/V6 farm ledgers and LaunchLab creator fees.
+- [Meteora DAMM v2](https://github.com/MeteoraAg/damm-v2-sdk) position NFTs and [DLMM](https://github.com/MeteoraAg/dlmm-sdk) V2 positions owned by the wallet. Fees assigned to another wallet are excluded.
+- [Kamino Farms](https://github.com/Kamino-Finance/farms-sdk) rewards, including delegated user states owned by this wallet.
+- [Pump.fun and PumpSwap](https://github.com/pump-fun/pump-public-docs/tree/main/idl) direct creator vaults. Creator checks use SOL or wrapped SOL and USDC. Shared fees and fees still held by individual pools are excluded.
+
+Pool and farm checks simulate collection without a signature. A positive receiving-account delta determines the estimate by mint. Limited SOL, rate limits, wide positions, oversized transactions and unsupported token hooks can leave the scan incomplete. Wrapped SOL stays wrapped. These checks do not cover every Solana protocol or off-chain airdrop.
+
+Inactive native stake includes principal. Refundable rent uses the dashboard’s
+empty-account rules. Scan shows the rent estimate after the service fee. Neither is added to earnings.
+Stake, DLMM, Kamino and Raydium farm checks need filtered `getProgramAccounts` support. Failed sources show as unavailable.
+
+Scan is read-only. Connect the matching wallet to review and sign in `/app`. Pump.fun and PumpSwap
+cashback and incentives, Orca fees and rewards, unlocked stake withdrawals
+and empty account closures are built locally in `lib/discover`. Token payouts
+may require a refundable account deposit. A full native stake withdrawal
+closes the stake account. Scan does not burn assets.
+
+**Reward fees** are 3.5% of each reviewed payout in its original asset,
+rounded down to whole base units. Inactive stake withdrawals are exempt.
+The reward fee and claim share a transaction. Pump cashback paired with a
+closure contributes its own fee once, separately from the rent calculation.
+
+Connect the configured fee wallet in App and open **Set up reward fee accounts**
+to review creation of missing USDC, RAY and wrapped SOL accounts. Enter a
+specific mint for other tokens. The fee wallet funds these deposits. Claims
+with unavailable receiving accounts stay visible under Rewards and are
+excluded from the selection until the next successful check.
+
+**Stranded SOL** checks owned token accounts and the mints they reference when
+the wallet is mint authority. Paste a mint, token account or SPL multisig in
+Scan to inspect it directly. The scanner compares each balance with the live
+rent minimum for its data length and excludes wrapped SOL. Closing an empty
+account already returns its excess, so the two estimates overlap.
+
+In App, the matching token owner or mint authority can review a
+[WithdrawExcessLamports](https://solana.com/developers/docs/tokens/advanced/withdraw-excess-lamports)
+instruction. The wallet receives the excess and pays 3.5% of that amount to
+the fee wallet in the same transaction, rounded down to whole lamports.
+Network costs apply separately. The reserve stays in the open account.
+Closing an empty account already recovers its excess with no additional recovery fee.
+The app rechecks the authority and
+balance, simulates the withdrawal and requires a positive net return.
+Multisig and program-controlled sources are read-only.
+
+In App, Sweep & Swap supports one selected balance worth at least $0.08,
+or 2–20 selected balances worth at least $0.05 each. A lone balance from
+$0.05 to under $0.08 stays in the wallet until another eligible balance
+is selected. The Burn filter automatically directs these balances to the same swap
+review. Swaps can share a wallet request. Unsupported routes, skipped quotes
+and failures never fall back to burns. Each quote
+uses an isolated temporary signer, a 0.5% slippage limit and one atomic
+transaction. The original account's rent fee is 3.5%. A 3% fee is included
+in Jupiter's exact-input RouteV2 quote if the service wallet has an initialized
+wSOL token account. Otherwise the transaction transfers 3% of the minimum SOL
+output to that wallet. Temporary account deposits are returned to the user.
+Unsupported routes, transfer extensions and failed simulations are skipped
+or stopped for review. Other burnable balances still require confirmation.
+
+Run `npm run test:discover` for local fixtures. No wallet or RPC is needed.
+
 ## Note for wallet security reviewers
 
 **SolCleanup deploys no on-chain program.** It is a web front end that builds
 standard instructions for existing programs and asks the user's wallet to sign
 them.
 
-These are the **only** instructions it ever builds:
+Only App requests wallet signatures. Scan can simulate unsigned reward collections.
 
 | Instruction | Program | When |
 |---|---|---|
 | `setComputeUnitLimit`, `setComputeUnitPrice` | Compute Budget | Every transaction |
-| `closeAccount` | SPL Token / Token-2022 | Every token account being closed. **Destination and authority are always the owner.** |
+| `closeAccount` | SPL Token / Token-2022 | Every token account being closed. Rent goes to the wallet. Temporary swap accounts use the temporary signer as authority. |
 | `burnChecked` | SPL Token / Token-2022 | Only for a balance the user explicitly chose to burn, for exactly the scanned amount |
 | `harvestWithheldTokensToMint` | Token-2022 | Only for an account being closed that holds withheld transfer fees. It moves those fees, which belong to the token's fee authority and never to the user, from the account to its mint, so the account can close. It is permissionless and moves none of the user's tokens |
 | `BurnV1` (instruction 41) | Metaplex Token Metadata | Only for an NFT the user explicitly chose to burn. Authority is the owner, so released rent returns to the owner |
@@ -28,13 +98,19 @@ These are the **only** instructions it ever builds:
 | `burn` | Metaplex Bubblegum | Only for a compressed NFT the user explicitly chose to burn (returns no rent, carries no fee) |
 | `transfer` | System Program | The disclosed service fee to the public fee wallet, plus, with a referral link, part of that same fee to the referrer |
 
+App also uses Raydium CLMM `decrease_liquidity_v2` with zero liquidity and farm withdrawals with a zero amount for harvesting. Meteora uses fee and reward claims. Kamino uses `harvest_reward`. No harvest removes principal. Claims use wallet-owned token accounts and are simulated again before signing.
+
+Other App instructions include creator fee collection, Pump cashback and incentive claims, Orca
+Whirlpool fee and reward collection, native stake withdrawal, associated
+token account creation, checked token transfers into temporary swap accounts
+and a validated Jupiter swap instruction.
+
 And these are instructions it **never** builds, anywhere in the code:
 
 - `approve` / `approveChecked`
 - `revoke`
 - `setAuthority`
-- token `transfer` / `transferChecked`
-- any delegation, mint, freeze or account-initialization instruction
+- any delegation, mint, or freeze instruction
 
 The instruction builders are in [`lib/close.ts`](lib/close.ts) (`buildInstructions`),
 [`lib/pump.ts`](lib/pump.ts) (`createClosePumpRewardsInstruction`),
@@ -83,12 +159,14 @@ they succeed.
 
 ## Fee
 
+- **3.5% of protocol rewards** in the original asset. No fee on inactive stake withdrawals.
+- **3.5% of stranded SOL** withdrawn separately, and **3% of swap proceeds**.
 - **3.5% of the rent each transaction returns** (`FEE_BPS = 350` in
   [`lib/config.ts`](lib/config.ts)), rounded down to the lamport.
 - No fee on compressed-NFT burns, which return no rent.
 - Fee wallet:
   [`HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp`](https://solscan.io/account/HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp)
-- Referrals: a share of the fee (25% by default) goes to the referrer in the
+- A share of the rent fee (25% by default) goes to the referrer in the
   same transaction. A wallet can't refer itself. If the referrer's wallet is
   empty and its share is below the rent-exempt minimum, the whole fee goes to
   the fee wallet instead of failing the claim.
@@ -97,10 +175,21 @@ they succeed.
 
 Every account is classified in [`lib/scan.ts`](lib/scan.ts) (`classify`).
 
-**Selected by default:** only empty accounts (raw balance exactly zero), and
-pump.fun reward accounts with nothing left to claim ([`lib/pump.ts`](lib/pump.ts)).
-A reward account with pending PUMP rewards, volume still counting or unclaimed
-cashback is shown but can't be selected.
+**Default selection** includes available reward claims and safe empty accounts,
+including empty Pump reward accounts ([`lib/pump.ts`](lib/pump.ts)). The table
+groups payouts by transaction and leaves selected reward destinations open.
+The slider shows all selected transactions together before any signature.
+Native Pump.fun cashback can share a transaction with an account closure batch
+when they fit. Other transactions can share a signing request. If a selection includes burns,
+the review lists the balances and requires explicit confirmation.
+Stake withdrawals, swaps and burns are opt-in.
+A Pump.fun account with only native cashback left can be selected for rent
+when its matching cashback is selected. Both instructions run atomically,
+cashback first. Only the remaining reserve counts toward the rent fee.
+Pending incentives, active volume and token cashback still block closure.
+If an otherwise fitting paired transaction needs extra room for wallet
+guards, it uses the default compute budget with no priority bid. Larger
+selections split into separately simulated transactions.
 
 **Never selectable at all** (the checkbox is disabled):
 
@@ -139,22 +228,24 @@ threshold in `VALUE_THRESHOLD_USD` in [`lib/config.ts`](lib/config.ts).
 3. **Before the signature prompt.** Every transaction is rebuilt with a fresh
    blockhash and simulated again. A transaction that fails either simulation
    never reaches the wallet.
-4. **One transaction per prompt.** The wallet is asked to sign one complete
-   transaction at a time (sign, send, confirm, then the next), never a bulk
-   request. If the user stops, confirmed transactions stay done and the rest
-   are reported as not sent.
+4. **Grouped signing.** For multiple transactions, SolCleanup uses one
+   `signAllTransactions` request when supported. The wallet controls how many
+   prompts appear. SolCleanup verifies every returned message and wallet
+   signature before sending any transaction. A declined or blocked request
+   stops the run. Wallets without batch signing receive individual requests.
+5. **Separate confirmations.** Transactions are submitted in order with
+   preflight enabled. If a batch stops, earlier confirmations remain final.
+   Check wallet activity and rescan before retrying outstanding items.
 
 ## Privacy
 
 - Keys and seed phrases are never requested.
 - The wallet address goes to the Solana RPC (as it does for any wallet app).
-  Price and name lookups send only public token mint addresses to Jupiter.
+  Price and name lookups send public token mint addresses to Jupiter. Quotes include the sell amount and a temporary trading address.
 - The server stores referral codes with the referrer's wallet, and for each
   referred claim only its transaction signature and amounts. The claiming
   wallet is not stored. Rate limiting uses hashed IP addresses.
-- Shareable `/check/<address>` pages show aggregate numbers only (no token
-  names or balances), are never indexed by search engines, and cache those
-  numbers for five minutes.
+- Shareable `/check/<address>` pages are marked noindex. The server caches aggregate numbers for five minutes. The browser reads current public balances directly.
 
 ## Setup
 
@@ -173,7 +264,7 @@ Fill in `.env.local` (every variable is documented in
 |---|---|
 | `NEXT_PUBLIC_SITE_URL` | Canonical URLs, sitemap and link previews. **Required for production builds.** |
 | `NEXT_PUBLIC_RPC_URL` | Browser RPC. Use a Helius (or other DAS-capable) URL whose key is locked to your domain. |
-| `RPC_URL` | Server RPC for portfolio, referral verification and shareable check pages. |
+| `RPC_URL` | Dedicated server RPC for portfolio, referral verification and shareable check pages. Keep the server key separate from the domain-restricted browser key. |
 | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | Referrals and rate limits (schema in [`supabase/migrations`](supabase/migrations)). Optional in development. |
 | `RATE_LIMIT_SALT` | Any long random string. |
 
@@ -181,10 +272,25 @@ Without `NEXT_PUBLIC_RPC_URL`, development builds route RPC calls through
 `app/api/rpc`, a read/simulate/send allowlist proxy to the public RPC that
 returns 404 in production.
 
-Useful commands:
+### Before publishing
+
+Run `npm run check:release` with the intended production environment.
+It checks the site origin, server RPC history, database tables and USDC,
+RAY and wSOL receiving accounts without signing or changing anything.
+Confirm the browser key allows the live domain in your RPC dashboard.
+The CLI cannot test browser origin restrictions or the host's settings.
+
+If a shared Helius browser URL rejects server history reads with HTTP 401 or
+403, the history reader retries public transaction lookups on Solana mainnet.
+The public endpoint can rate-limit requests. Use a dedicated server key for
+production. If a reward fee account is missing, use **Set up reward fee
+accounts** in the app with the fee wallet and rerun the check.
+
+### Useful commands
 
 ```bash
 npm run typecheck
+npm run test:discover
 npm run build
 npm run scan -- <wallet address>   # classify a wallet from the terminal
 ```
