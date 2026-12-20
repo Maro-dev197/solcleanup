@@ -25,16 +25,20 @@ import {
 } from "@solana/web3.js";
 import {
   FEE_BPS,
+  FEE_WALLET,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   VALUE_THRESHOLD_USD,
   WSOL_MINT,
 } from "./config";
+import { eligible, mustPreserve } from "./cleanup";
 import { LP_MINT_AUTHORITIES, LP_NAME_PATTERNS, LST_MINTS } from "./protected";
 import { fetchPrices, fetchTokenMeta, type TokenMeta } from "./market";
 import { fetchNftInfo, TokenStandard, type NftInfo, type RentSource } from "./nft";
 import { fetchCnfts, type CnftInfo } from "./cnft";
-import { fetchPumpRewards, type PumpRewardInfo } from "./pump";
+import { PUMP_AMM_PROGRAM_ID, fetchPumpRewards, type PumpRewardInfo } from "./pump";
+import { getAssociatedTokenAddressSync, NATIVE_MINT_2022 } from "@solana/spl-token";
+import { findExcess, type Candidate, type Stranded } from "./excess";
 import { sweepAssets } from "./das";
 
 export type AccountStatus = "empty" | "dust" | "protected";
@@ -72,11 +76,13 @@ export interface ScannedAccount {
   priceUsd: number | null;
   valueUsd: number | null;
   status: AccountStatus;
+  /** Priced fungible token without any hard blocks or LP, NFT or staking protections. */
+  swapCandidate?: boolean;
   /** Human-readable reasons for the status (shown on protected rows). */
   reasons: string[];
   /** True for empty accounts and burnable dust. Never for protected ones. */
   closable: boolean;
-  /** Dust only: the balance must be burned (exactly amountRaw) before the close. */
+  /** Explicit burn path only. Swap candidates never use this flag. */
   burn: boolean;
   /**
    * Token-2022 only: the account holds withheld transfer fees, so they are
@@ -99,6 +105,7 @@ export interface ScanTotals {
 }
 
 export interface ScanResult {
+  stranded?: Stranded;
   owner: string;
   accounts: ScannedAccount[];
   totals: ScanTotals;
@@ -106,7 +113,7 @@ export interface ScanResult {
   scannedAt: number;
 }
 
-export type ScanPhase = "token" | "token2022" | "mints" | "market" | "done";
+export type ScanPhase = "token" | "token2022" | "mints" | "market" | "excess" | "rewards" | "done";
 
 export interface ScanProgress {
   phase: ScanPhase;
@@ -116,6 +123,8 @@ export interface ScanProgress {
 }
 
 interface MintData {
+  space: number;
+  balance: number;
   decimals: number;
   supply: string;
   mintAuthority: string | null;
@@ -125,16 +134,7 @@ type ParsedTokenAccount = { pubkey: PublicKey; account: AccountInfo<ParsedAccoun
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 
-/** Validate a base58 address string. Returns a PublicKey or null. */
-export function parseAddress(input: string): PublicKey | null {
-  const trimmed = input.trim();
-  if (trimmed.length < 32 || trimmed.length > 44) return null;
-  try {
-    return new PublicKey(trimmed);
-  } catch {
-    return null;
-  }
-}
+export { parseAddress } from "./address";
 
 /** Fee owed on a given amount of reclaimed rent — identical math to the transaction builder. */
 export const feeFor = (rentLamports: number): number => Math.floor((rentLamports * FEE_BPS) / 10_000);
@@ -172,6 +172,9 @@ async function fetchMints(connection: Connection, mints: string[]): Promise<Map<
           if (!isRecord(parsed) || !isRecord(parsed.info)) return;
           const inf = parsed.info;
           out.set(key.toBase58(), {
+            space: parsed.type === "mint" && inf.isInitialized === true &&
+              [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].includes(info.owner?.toBase58()) ? data.space : 0,
+            balance: info.lamports,
             decimals: typeof inf.decimals === "number" ? inf.decimals : 0,
             supply: typeof inf.supply === "string" ? inf.supply : "0",
             mintAuthority: typeof inf.mintAuthority === "string" ? inf.mintAuthority : null,
@@ -187,7 +190,11 @@ async function fetchMints(connection: Connection, mints: string[]): Promise<Map<
 // Classification
 // ---------------------------------------------------------------------------
 
+const nativeMint2022 = NATIVE_MINT_2022.toBase58();
+
 interface RawAccount {
+  space: number;
+  native: boolean;
   address: string;
   mint: string;
   program: TokenProgram;
@@ -229,6 +236,8 @@ function readTokenAccount(item: ParsedTokenAccount, program: TokenProgram, owner
 
   return {
     address: item.pubkey.toBase58(),
+    space: info.state === "initialized" || info.state === "frozen" ? data.space : 0,
+    native: info.isNative === true || info.mint === WSOL_MINT || info.mint === nativeMint2022,
     mint: String(info.mint),
     program,
     programId: program === "spl" ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID,
@@ -250,12 +259,15 @@ function classify(
   meta: { symbol: string; name: string } | undefined,
   priceUsd: number | null,
   pnft = false,
-): { status: AccountStatus; reasons: string[]; valueUsd: number | null; selectable: boolean } {
+): { status: AccountStatus; reasons: string[]; valueUsd: number | null; selectable: boolean; swapCandidate?: boolean } {
   const isZero = raw.amountRaw === "0" && raw.uiAmount === 0;
   const valueUsd = priceUsd !== null && Number.isFinite(raw.uiAmount) ? raw.uiAmount * priceUsd : null;
 
   // --- Hard blocks: a burn or close would fail or lose funds. Never selectable. ---
   const hard: string[] = [];
+  if (owner === FEE_WALLET && isZero && getAssociatedTokenAddressSync(
+    new PublicKey(raw.mint), new PublicKey(owner), false, new PublicKey(raw.programId),
+  ).toBase58() === raw.address) hard.push("SolCleanup fee receiving account");
   if (raw.frozen && !pnft) hard.push("Account is frozen");
   if (raw.closeAuthority && raw.closeAuthority !== owner) hard.push("Non-standard close authority");
   hard.push(...raw.extensionReasons);
@@ -282,9 +294,9 @@ function classify(
     return { status: "protected", reasons: ["No price found"], valueUsd, selectable: true };
   }
   if (valueUsd >= VALUE_THRESHOLD_USD) {
-    return { status: "protected", reasons: [`Worth about $${valueUsd.toFixed(2)}`], valueUsd, selectable: true };
+    return { status: "protected", reasons: [`Worth about $${valueUsd.toFixed(2)}`], valueUsd, selectable: true, swapCandidate: true };
   }
-  return { status: "dust", reasons: ["Burn the leftover balance, then close"], valueUsd, selectable: true };
+  return { status: "dust", reasons: ["Burn the leftover balance, then close"], valueUsd, selectable: true, swapCandidate: true };
 }
 
 export function computeTotals(accounts: ScannedAccount[], selected?: Set<string>): ScanTotals {
@@ -306,7 +318,7 @@ export function computeTotals(accounts: ScannedAccount[], selected?: Set<string>
     if (counted) {
       t.closable += 1;
       t.reclaimableLamports += a.lamports;
-      if (a.burn) t.burns += 1;
+      if (a.burn && !mustPreserve(a)) t.burns += 1;
     }
   }
   t.feeLamports = feeFor(t.reclaimableLamports);
@@ -326,6 +338,8 @@ export async function scanWallet(
   connection: Connection,
   owner: PublicKey,
   onProgress?: (p: ScanProgress) => void,
+  scope: "dashboard" | "scan" = "dashboard",
+  includeExcess = false,
 ): Promise<ScanResult> {
   const ownerStr = owner.toBase58();
   const report = (phase: ScanPhase, label: string, fraction: number) =>
@@ -360,7 +374,8 @@ export async function scanWallet(
   // Mint data and the DAS asset sweep (names, known prices, cNFTs) run side by side.
   const [mintData, sweep] = await Promise.all([
     mints.length > 0 ? fetchMints(connection, mints) : Promise.resolve(new Map<string, MintData>()),
-    sweepAssets(connection.rpcEndpoint, ownerStr, raws.length).catch(() => null),
+    !connection.rpcEndpoint || connection.rpcEndpoint.endsWith("/api/rpc")
+      ? null : sweepAssets(connection.rpcEndpoint, ownerStr, raws.length).catch(() => null),
   ]);
 
   report("market", "Fetching prices and token names", 0.75);
@@ -369,11 +384,11 @@ export async function scanWallet(
     const md = mintData.get(r.mint);
     return r.amountRaw === "1" && md?.decimals === 0 && md.supply === "1";
   });
-  const nftsP = nftCandidates.length > 0
+  const nftsP = scope === "dashboard" && nftCandidates.length > 0
     ? fetchNftInfo(connection, nftCandidates.map((r) => ({ mint: r.mint, tokenAccount: r.address, programId: r.programId }))).catch(() => new Map<string, NftInfo>())
     : Promise.resolve(new Map<string, NftInfo>());
   // Compressed NFTs (needs an RPC with the DAS API; silently skipped otherwise).
-  const cnftsP = fetchCnfts(connection, ownerStr, sweep?.compressed).catch(() => []);
+  const cnftsP = scope === "scan" || connection.rpcEndpoint?.endsWith("/api/rpc") ? [] : fetchCnfts(connection, ownerStr, sweep?.compressed).catch(() => []);
   // pump.fun reward accounts (not token accounts; closed through pump.fun's program).
   const pumpP = fetchPumpRewards(connection, owner).catch(() => []);
 
@@ -381,7 +396,12 @@ export async function scanWallet(
   // closed by default, so they go ahead of price lookups in Jupiter's small
   // rate-limit window. DAS doesn't list zero balances, so Jupiter covers these.
   const meta = new Map<string, TokenMeta>(sweep?.meta ?? []);
+  // Fill unused space in the same lookup with held mints for the burn dialog.
   const emptyMints = [...new Set(raws.filter((r) => r.amountRaw === "0" && !meta.has(r.mint)).map((r) => r.mint))];
+  if (emptyMints.length < 100) {
+    const missing = new Set(raws.filter((r) => r.amountRaw !== "0" && !meta.has(r.mint)).map((r) => r.mint));
+    emptyMints.push(...Array.from(missing).slice(0, 100 - emptyMints.length));
+  }
   if (emptyMints.length > 0) for (const [k, v] of await fetchTokenMeta(emptyMints)) meta.set(k, v);
 
   // Prices: Jupiter for every non-zero balance, within a time budget. SOL rides
@@ -394,8 +414,8 @@ export async function scanWallet(
   const prices = new Map(jup);
   for (const [mint, p] of sweep?.prices ?? []) prices.set(mint, Math.max(p, jup.get(mint) ?? 0));
 
-  // Names for priced balances DAS didn't name (cosmetic; usually none left).
-  const metaMints = [...new Set(raws.filter((r) => r.amountRaw !== "0" && prices.has(r.mint) && !meta.has(r.mint)).map((r) => r.mint))];
+  // Include unpriced balances so the burn review can identify them too.
+  const metaMints = [...new Set(raws.filter((r) => r.amountRaw !== "0" && !meta.has(r.mint)).map((r) => r.mint))];
   if (metaMints.length > 0) for (const [k, v] of await fetchTokenMeta(metaMints, 3_000)) meta.set(k, v);
   const solPriceUsd = prices.get(WSOL_MINT) ?? null;
 
@@ -407,7 +427,7 @@ export async function scanWallet(
     const price = prices.get(raw.mint) ?? null;
     const nft = nfts.get(raw.address);
     const pnft = nft?.tokenStandard === TokenStandard.ProgrammableNonFungible;
-    const { status, reasons, valueUsd, selectable } = classify(raw, ownerStr, mintData.get(raw.mint), m, price, pnft);
+    const { status, reasons, valueUsd, selectable, swapCandidate } = classify(raw, ownerStr, mintData.get(raw.mint), m, price, pnft);
     const extra = nft ? nft.sources.reduce((sum: number, x: RentSource) => sum + x.lamports, 0) : 0;
     return {
       kind: nft ? "nft" : "token",
@@ -429,6 +449,7 @@ export async function scanWallet(
       priceUsd: price,
       valueUsd,
       status,
+      swapCandidate,
       reasons,
       // Protected accounts are selectable only by hand (never by default or "Add dust").
       closable: selectable,
@@ -476,12 +497,12 @@ export async function scanWallet(
       amountRaw: "0",
       uiAmount: 0,
       decimals: 0,
-      lamports: p.lamports,
+      lamports: p.lamports - (p.info.cashbackLamports ?? 0),
       frozen: false,
       closeAuthority: null,
-      symbol: `${p.info.label} rewards`,
+      symbol: `${p.info.programId === PUMP_AMM_PROGRAM_ID ? "PumpSwap" : "Pump.fun"} ${ok ? "account rent" : "reward account"}`,
       name: `${p.info.label} reward account`,
-      logo: null,
+      logo: p.info.programId === PUMP_AMM_PROGRAM_ID ? "/protocols/pumpswap.png" : "/protocols/pump.webp",
       priceUsd: null,
       valueUsd: ok ? 0 : null,
       // Nothing left to claim in it: as empty as an empty token account.
@@ -493,10 +514,41 @@ export async function scanWallet(
     });
   }
 
+  // Preserve the Burn filter as an entry point, but route priced balances to swap review.
+  for (const account of accounts) {
+    if (!mustPreserve(account) || !account.closable) continue;
+    if (eligible(account)) {
+      account.burn = false;
+      account.reasons = ["Swap to SOL and return the rent"];
+    } else {
+      account.closable = false;
+      account.burn = false;
+      account.status = "protected";
+      account.reasons.unshift("Swap unsupported. Balance kept safe.");
+    }
+  }
+
   // Stable order: closable first (largest rent first), then the rest by value.
   const rank: Record<AccountStatus, number> = { empty: 0, dust: 1, protected: 2 };
   accounts.sort((a, b) => rank[a.status] - rank[b.status] || b.lamports - a.lamports || (b.valueUsd ?? 0) - (a.valueUsd ?? 0));
 
+  let stranded: Stranded | undefined;
+  if (includeExcess) {
+    report("excess", "Checking for stranded SOL", 0.9);
+    const empty = new Set(accounts.filter((a) => a.status === "empty").map((a) => a.address));
+    const candidates: Candidate[] = [];
+    for (const raw of raws) {
+      if (raw.native) continue;
+      candidates.push({ kind: "Token account", address: raw.address, balance: raw.lamports,
+        space: raw.space, inRent: empty.has(raw.address) });
+    }
+    for (const [address, mint] of mintData) {
+      if (mint.mintAuthority === ownerStr && address !== ownerStr) {
+        candidates.push({ kind: "Mint", address, balance: mint.balance, space: mint.space, inRent: false });
+      }
+    }
+    stranded = await findExcess(connection, candidates);
+  }
   report("done", "Scan complete", 1);
-  return { owner: ownerStr, accounts, totals: computeTotals(accounts), solPriceUsd, scannedAt: Date.now() };
+  return { owner: ownerStr, accounts, stranded, totals: computeTotals(accounts), solPriceUsd, scannedAt: Date.now() };
 }
