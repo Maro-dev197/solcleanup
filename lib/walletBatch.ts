@@ -27,30 +27,49 @@ const lighthouse = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 // Only single-target account, mint, token and stake assertions. Never memory writes or closes.
 const assertions = new Set([2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
 
-/** Compare against the reviewed bytes, allowing a wallet to append Lighthouse
- * checks on existing accounts. Never remove the checks from the signed tx. */
+/** Phantom can recompile the v0 key list when it adds Lighthouse assertions.
+ * Reindex a private copy of the review, never the wallet's signed message. */
 export function matchesReview(original: Buffer, tx: VersionedTransaction) {
   const actual = tx.message;
   const bytes = Buffer.from(actual.serialize());
   if (original.equals(bytes)) return true;
   if (actual.version !== 0 || original[0] !== 0x80) return false;
   const expected = MessageV0.deserialize(original);
-  const programIndex = expected.staticAccountKeys.length;
-  const program = actual.staticAccountKeys[programIndex];
-  if (!program || program.toBase58() !== lighthouse || expected.staticAccountKeys.some(k => k.equals(program))) return false;
+  const oldKeys = expected.staticAccountKeys;
+  const keys = actual.staticAccountKeys;
+  if (keys.length !== oldKeys.length + 1 || keys.length + expected.numAccountKeysFromLookups > 256) return false;
+  const positions = new Map(keys.map((key, index) => [key.toBase58(), index]));
+  const programIndex = positions.get(lighthouse);
+  if (positions.size !== keys.length || programIndex === undefined ||
+      actual.isAccountSigner(programIndex) || actual.isAccountWritable(programIndex)) return false;
+
+  // Require a bijection within permission groups. Signer positions (including
+  // the fee payer) are fixed. No new accounts other than the read-only guard.
+  const indices: number[] = [];
+  for (const [i, key] of oldKeys.entries()) {
+    const j = positions.get(key.toBase58());
+    if (j === undefined || j === programIndex || indices.includes(j) ||
+        expected.isAccountSigner(i) !== actual.isAccountSigner(j) ||
+        expected.isAccountWritable(i) !== actual.isAccountWritable(j) ||
+        (expected.isAccountSigner(i) && i !== j)) return false;
+    indices.push(j);
+  }
   const guards = actual.compiledInstructions.slice(expected.compiledInstructions.length);
   if (!guards.length || !guards.every(ix => {
     const target = ix.accountKeyIndexes[0];
     return ix.programIdIndex === programIndex && ix.data.length > 1 && assertions.has(ix.data[0]!) &&
       ix.accountKeyIndexes.length === 1 && target !== undefined && target !== programIndex &&
-      target < programIndex + 1 + expected.numAccountKeysFromLookups;
+      target < keys.length + expected.numAccountKeysFromLookups;
   })) return false;
 
-  // Inserting one read-only program key moves the lookup-table keys by one.
-  expected.staticAccountKeys.push(program);
+  // Lookup tables must remain byte-identical. Their loaded keys follow all
+  // static keys, so each loaded index shifts by exactly one.
+  const remap = (i: number) => i < oldKeys.length ? indices[i]! : i + 1;
+  expected.staticAccountKeys = keys;
   expected.header.numReadonlyUnsignedAccounts++;
   for (const ix of expected.compiledInstructions) {
-    ix.accountKeyIndexes = ix.accountKeyIndexes.map(i => i >= programIndex ? i + 1 : i);
+    ix.programIdIndex = remap(ix.programIdIndex);
+    ix.accountKeyIndexes = ix.accountKeyIndexes.map(remap);
   }
   expected.compiledInstructions.push(...guards);
   return bytes.equals(Buffer.from(expected.serialize()));
@@ -88,16 +107,22 @@ async function checkedRequest(wallet: SigningWallet, txs: VersionedTransaction[]
   } catch (error) {
     checkSigningError(error);
   }
-  const invalid = "The wallet returned an incomplete or changed selection. This request was not submitted.";
-  if (signed?.length !== messages.length) throw new BatchSigningError(invalid);
+  const incomplete = "The wallet did not return every transaction. This request was not submitted.";
+  if (signed?.length !== messages.length) throw new BatchSigningError(incomplete);
   return messages.map((message, index) => {
     const tx = signed[index];
-    const signature = tx?.signatures[0];
-    if (!tx || !signature || !matchesReview(message, tx) ||
-        !ed25519.verify(signature, tx.message.serialize(), owner)) throw new BatchSigningError(invalid);
-    // Isolate pending transactions from later changes to the adapter's objects.
+    if (!tx) throw new BatchSigningError(incomplete);
+    // Verify the same serialized transaction that will be submitted.
     const raw = tx.serialize();
     if (raw.length > V0_PACKET_BYTES) throw new BatchSigningError("The signed transaction exceeds the packet limit. Nothing was submitted.");
-    return VersionedTransaction.deserialize(raw);
+    const checked = VersionedTransaction.deserialize(raw);
+    if (!matchesReview(message, checked)) {
+      throw new BatchSigningError("The wallet returned a changed selection. Review the transaction again. Nothing was submitted.");
+    }
+    const signature = checked.signatures[0];
+    if (!signature || !ed25519.verify(signature, checked.message.serialize(), owner)) {
+      throw new BatchSigningError("The wallet signature could not be verified. Nothing was submitted.");
+    }
+    return checked;
   });
 }
