@@ -12,7 +12,7 @@ import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
 import type { Job } from "@/lib/discover/review";
 import { prepareReview, reviewChange, type ReviewStep } from "@/lib/discover/prepareReview";
-import { BatchSigningError, claimSigningMethods, WalletBlockedError } from "@/lib/walletBatch";
+import { BatchSigningError, claimMethods, WalletBlockedError } from "@/lib/walletBatch";
 import { approveSelection, requireCheck, ReviewError } from "@/lib/discover/transaction";
 import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { WalletProgressCard } from "@/components/app/ExecutingCard";
@@ -25,7 +25,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   const { connection } = useConnection();
   const adapter = useWallet();
   const { publicKey } = adapter;
-  const { signTransaction, signAllTransactions } = claimSigningMethods(adapter.wallet?.adapter.name, adapter);
+  const { signTransaction, signAllTransactions } = claimMethods(adapter.wallet?.adapter, adapter);
   const [steps, setSteps] = useState<ReviewStep[]>([]);
   const grouped = !!signAllTransactions && steps.length > 1;
   const [prepared, setPrepared] = useState(0);
@@ -52,6 +52,7 @@ export function Review({ jobs, target, finish, onComplete }: {
     if (!publicKey || !matches || changed.current) return;
     const prepare = async () => {
       try {
+        requireCheck(signTransaction || signAllTransactions, "This selection needs a wallet that supports signing Solana v0 transactions.");
         const result = await prepareReview(connection, publicKey, jobs, () => !ignore, (n) => { if (!ignore) setPrepared(n); });
         if (!ignore) setSteps(result);
       } catch (e) {
@@ -60,7 +61,7 @@ export function Review({ jobs, target, finish, onComplete }: {
     };
     const start = setTimeout(() => void prepare(), 0);
     return () => { ignore = true; clearTimeout(start); };
-  }, [jobs, publicKey, matches, connection, retry]);
+  }, [jobs, publicKey, matches, connection, retry, signTransaction, signAllTransactions]);
 
   function refresh() {
     setSteps([]);
