@@ -255,7 +255,7 @@ spl-token close --address <TOKEN_ACCOUNT_ADDRESS>`}</Pre>
           <strong>Finds everything.</strong> It reads every account you own under both token programs and marks which are empty.
         </li>
         <li>
-          <strong>Protects by default.</strong> Only empty accounts are selected. NFTs, LP and staking tokens, anything worth $
+          <strong>Protects by default.</strong> Empty accounts and available reward claims are selected. NFTs, LP and staking tokens, anything worth $
           {VALUE_THRESHOLD_USD} or more, and unusual accounts are never picked for you.
         </li>
         <li>
