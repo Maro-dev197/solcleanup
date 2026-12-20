@@ -47,8 +47,8 @@ export async function loadClaimDetails(
         partial = true;
         break;
       }
-      if (body.publicRpc && (todo.length || i + 4 < missing.length)) {
-        const delay = body.throttled ? 11000 : 5200;
+      if (todo.length || i + 4 < missing.length) {
+        const delay = body.publicRpc ? (body.throttled ? 11000 : 5200) : body.throttled ? 1000 * (retry + 1) : 1150;
         await new Promise(resolve => setTimeout(resolve, Math.max(0, delay - (Date.now() - started))));
       }
     }
