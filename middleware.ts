@@ -51,8 +51,9 @@ export async function middleware(req: NextRequest, event: NextFetchEvent) {
     // Server routes independently resolve the function IP for rate limits,
     // sharing the "unknown" bucket if it is unavailable there too.
     const platform = trustedPlatform();
-    const admin = /^\/(?:api\/)?control(?:\/|$)/.test(pathname);
-    if (platform && (platform !== "netlify" || admin)) return forbidden();
+    const admin = /^\/(?:api\/control|control-room)(?:\/|$)/.test(pathname);
+    const readOnly = req.method === "GET" || req.method === "HEAD";
+    if (platform && (platform !== "netlify" || admin || !readOnly)) return forbidden();
   }
 
   const threat = inspectRequest(pathname, search, userAgent);
