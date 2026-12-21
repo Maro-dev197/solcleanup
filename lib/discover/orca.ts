@@ -110,7 +110,7 @@ export async function orcaBalances(connection: Connection, mints: string[]): Pro
   const note = positions.length ? "Estimates before transfer fees. The final amount can change before harvest." : undefined;
   const warning = partial ? "Only the last recorded amounts were available for some positions. More may have accrued." : undefined;
   return {
-    fees: { items: balances.filter((b) => b.label === "Trading fees"), note, warning },
+    fees: { positionMints: positions.map(p => p.mint), items: balances.filter((b) => b.label === "Trading fees"), note, warning },
     lp: { items: balances.filter((b) => b.label === "LP rewards"), note, warning },
   };
 }
