@@ -329,7 +329,7 @@ One hero total in mono at `text-72` (cornflower: it is SOL coming back), with th
 
 ## Slide to Confirm (claim control)
 
-`components/ui/SlideToConfirm.tsx`. At rest: a glossy knob (`--knob-face`) with cornflower-ink chevrons on a recessed bed with the shimmering label. Pressed, the knob lifts into the same glass lens as Lens Tabs (scale 1.32, `--lens-glass`, `--lens-rim`), magnifying the label it passes over; the chevrons fade so the magnified text stays clean. Released short of 90%: springs back, nothing fires. At the end (or Enter / Space): the lens settles into a cornflower knob with a check, the bed draws in around it, and "Preparing your claim…" appears to its left; onConfirm fires once. resetKey restores it. Reduced motion: no lens.
+`components/ui/SlideToConfirm.tsx` and its CSS module use a frosted white thumb on a neutral track in both themes. While dragging, the chevrons fade and the thumb grows into a clear lens that bends the track and label. The track contracts and fades near the end. Release before 90% to spring back. Release at or beyond 90%, or activate with Enter or Space, for a cornflower check and the completion label. The callback fires once. A reset or disabled state cancels pending activation. Reduced motion skips the lens, shimmer, spring and completion delay.
 
 ## Liquid Glass Cards (site-wide)
 

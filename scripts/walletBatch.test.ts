@@ -8,7 +8,8 @@ import { applyRewardFees } from "../lib/discover/rewardFees";
 import { rewardJobs } from "../lib/discover/review";
 import { prepareReview } from "../lib/discover/prepareReview";
 import { sampleScan } from "../app/claim-demo/sample";
-import { claimMethods, claimSigningMethods, lighthouse, matchesReview, WalletBlockedError, WalletSubmissionUnknownError } from "../lib/walletBatch";
+import { claimMethods, claimSigningMethods, lighthouse, matchesReview, networkFeeLimit, reviewedNetworkFees,
+  WalletBlockedError, WalletSubmissionUnknownError } from "../lib/walletBatch";
 import { CoinbaseWalletAdapter } from "@solana/wallet-adapter-coinbase";
 import { PhantomWalletAdapter } from "@solana/wallet-adapter-phantom";
 import { SolflareWalletAdapter } from "@solana/wallet-adapter-solflare";
@@ -756,6 +757,50 @@ test("a grouped swap still needs the temporary signer and adequate proceeds afte
       assert.ok(!f.log.includes("send"));
     }
   }
+});
+
+test("network allowance covers one reviewed selection, including separate wallet prompts", async () => {
+  const change = { index: 0, before: 7931, after: 11087, net: 6878086 };
+  const next = { ...change, index: 1, after: 9775 };
+  let asked = 0;
+  const ask = async () => { asked++; return false; };
+  let extra = 0;
+  const apply = (delta: number) => { extra += delta; };
+  assert.equal(networkFeeLimit(change.before), 12931);
+  const review = reviewedNetworkFees(change.before + next.before, ask, apply);
+  assert.equal(await review([change]), true);
+  assert.equal(extra, 3156);
+  assert.equal(await review([next]), true);
+  assert.equal(extra, 5000);
+  assert.equal(asked, 0);
+  assert.equal(await review([change]), false);
+  assert.equal(await reviewedNetworkFees(undefined, ask, apply)([change]), false);
+  assert.equal(await reviewedNetworkFees(15862, ask, apply)([change, { ...next, after: 9776 }]), false);
+  assert.equal(asked, 3);
+  assert.equal(extra, 5000);
+  assert.ok(await reviewedNetworkFees(15862, async () => true, apply)([change, { ...change, index: 1 }]));
+  assert.equal(extra, 11312);
+});
+
+test("reviewed rent claim applies the wallet's verified fee once without a second prompt", async () => {
+  const f = fixture(1);
+  const owner = f.wallet.publicKey;
+  const batch = makeBatches(sampleScan.result.accounts.slice(0, 5), owner)[0]!;
+  const ready = [{ ...batch, computeUnitLimit: 100000, priorityMicroLamports: 29310,
+    networkFeeLamports: 7931, instructionCount: 8, simulationError: null }];
+  const sign = f.wallet.signTransaction!;
+  f.wallet.signTransaction = async tx => {
+    tx.message.compiledInstructions[1]!.data = ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 60870 }).data;
+    return sign(tx);
+  };
+  f.connection.getFeeForMessage = async () => ({ context: { slot: 1 }, value: 11087 });
+  let extra = 0;
+  f.wallet.confirmNetworkFee = reviewedNetworkFees(7931, async () => assert.fail("unexpected prompt"), n => { extra += n; });
+  const [result] = await executePlan(f.connection, f.wallet, { ready } as Plan, () => {});
+  assert.ok(result?.ok);
+  assert.equal(result.netLamports, batch.rentLamports - batch.feeLamports - 11087);
+  assert.equal(extra, 3156);
+  assert.equal(f.log.filter(item => item === "send").length, 1);
 });
 
 test("the same verified network price change works on rent and stranded SOL, with a fresh authority check", async () => {

@@ -39,7 +39,7 @@ export function useClose() {
   const { connection } = useConnection();
   const adapter = useWallet();
   const { publicKey } = adapter;
-  const { confirmNetworkFee, feeDialog, extraFee, resetFee } = useNetworkFeeReview(publicKey?.toBase58());
+  const { beginFeeReview, feeReview, extraFee } = useNetworkFeeReview(publicKey?.toBase58());
   const { signTransaction, signAllTransactions, sendClose } = claimMethods(adapter.wallet?.adapter, adapter);
   const session = useRef(0);
   useEffect(() => () => { session.current++; }, [publicKey]);
@@ -51,7 +51,8 @@ export function useClose() {
   const execute = useCallback(
     async (plan: Plan) => {
       if (!publicKey) return;
-      resetFee();
+      const reviewed = plan.ready.some(batch => batch.accounts.some(a => a.burn));
+      const confirmNetworkFee = beginFeeReview(reviewed ? plan.totals.networkFeeLamports : undefined);
       try {
         const start = session.current;
         const outcomes = await executePlan(
@@ -77,7 +78,7 @@ export function useClose() {
         });
       }
     },
-    [connection, publicKey, signTransaction, signAllTransactions, sendClose, confirmNetworkFee, resetFee],
+    [connection, publicKey, signTransaction, signAllTransactions, sendClose, beginFeeReview],
   );
 
   /**
@@ -127,5 +128,5 @@ export function useClose() {
   const displayState = state.status === "executing" && extraFee
     ? { ...state, plan: { ...state.plan, totals: { ...state.plan.totals, netLamports: state.plan.totals.netLamports - extraFee } } }
     : state;
-  return { state: displayState, prepare, execute, reset, feeDialog };
+  return { state: displayState, prepare, execute, reset, feeReview };
 }

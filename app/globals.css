@@ -37,7 +37,6 @@
   --lens-pill: #ffffff;
   --lens-glass: radial-gradient(120% 90% at 50% 115%, rgb(255 255 255 / 0.75), transparent 60%), linear-gradient(to bottom, #d9d7d2, #e8e6e1);
   --lens-rim: rgb(255 255 255 / 0.95);
-  --knob-face: radial-gradient(circle at 50% 28%, #ffffff 0%, #f7f5f0 55%, #e4e0d7 100%); /* SlideToConfirm */
   /* Liquid glass cards: translucent fill, a specular sheen, a bright top rim. */
   --glass-fill: rgb(253 252 249 / 0.58);
   --glass-sheen: linear-gradient(145deg, rgb(255 255 255 / 0.75) 0%, rgb(255 255 255 / 0.12) 38%, rgb(255 255 255 / 0) 60%, rgb(255 255 255 / 0.25) 100%);
@@ -83,7 +82,6 @@
   --lens-pill: #2e2e2e;
   --lens-glass: radial-gradient(120% 90% at 50% 115%, rgb(255 255 255 / 0.1), transparent 60%), linear-gradient(to bottom, #262626, #323232);
   --lens-rim: rgb(255 255 255 / 0.22);
-  --knob-face: radial-gradient(circle at 50% 28%, #4d4d4d 0%, #383838 60%, #2b2b2b 100%);
   --glass-fill: rgb(22 22 22 / 0.5);
   --glass-sheen: linear-gradient(145deg, rgb(255 255 255 / 0.09) 0%, rgb(255 255 255 / 0.02) 38%, rgb(255 255 255 / 0) 60%, rgb(255 255 255 / 0.04) 100%);
   --glass-rim: rgb(255 255 255 / 0.14);
@@ -269,29 +267,6 @@ html.lenis body {
 .print > div:nth-child(2) { animation-delay: 1000ms; }
 .print > div:nth-child(3) { animation-delay: 1100ms; }
 .print > div:nth-child(4) { animation-delay: 1260ms; }
-
-/* Slide-to-claim label: a soft light sweeps left to right, inviting the drag. */
-.slide-shimmer {
-  color: var(--text-mid);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .slide-shimmer {
-    background: linear-gradient(90deg, var(--text-mid) 0%, var(--text-mid) 40%, var(--text-hi) 50%, var(--text-mid) 60%, var(--text-mid) 100%);
-    background-size: 250% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: shimmer 2.6s linear infinite;
-  }
-}
-@keyframes shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: -150% 0;
-  }
-}
 
 /* Readable wrapping */
 h1,

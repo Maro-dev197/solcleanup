@@ -11,7 +11,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { Check, ExternalLink, Loader2, Wallet, X } from "lucide-react";
 import type { ExecutionProgress, Plan } from "@/lib/close";
 import { formatSol, plural, shortAddress } from "@/lib/format";
-import { FEE_PERCENT_LABEL, solscanTx } from "@/lib/config";
+import { solscanTx } from "@/lib/config";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 
 const ease = [0.16, 1, 0.3, 1] as const;
@@ -71,12 +71,12 @@ function WalletMark({ phase, reduce }: { phase: ExecutionProgress["phase"]; redu
   );
 }
 
-export function ExecutingCard({ progress: p, plan }: { progress: ExecutionProgress; plan: Plan }) {
+export function ExecutingCard({ progress: p, plan, feeReview }: { progress: ExecutionProgress; plan: Plan; feeReview?: ReactNode }) {
   const t = plan.totals;
   const sent = p.outcomes.length > 0;
   return (
     <WalletProgressCard progress={p}
-      rentFeeLamports={plan.ready.some((batch) => batch.accounts.some((a) => a.burn)) ? t.feeLamports : 0}
+      feeReview={feeReview}
       label={sent ? "Claimed so far" : "You'll receive"}
       lamports={sent ? p.recoveredLamports : t.netLamports}
       caption={sent ? `${p.closedAccounts} of ${t.accounts} accounts closed` : `from ${plural(t.accounts, "account")}`} />
@@ -90,8 +90,8 @@ type WalletProgress = Pick<ExecutionProgress, "phase" | "batchIndex" | "batchCou
 
 const formatReturn = (value: number) => formatSol(value, value !== 0 && Math.abs(value) < 1_000_000 ? 9 : 4);
 
-export function WalletProgressCard({ progress: p, label, lamports, caption, demoControls, rentFeeLamports = 0 }: {
-  progress: WalletProgress; label: string; lamports: number; caption: string; demoControls?: ReactNode; rentFeeLamports?: number;
+export function WalletProgressCard({ progress: p, label, lamports, caption, demoControls, feeReview }: {
+  progress: WalletProgress; label: string; lamports: number; caption: string; demoControls?: ReactNode; feeReview?: ReactNode;
 }) {
   const reduce = !!useReducedMotion();
   const step = stepIndex(p.phase);
@@ -106,7 +106,7 @@ export function WalletProgressCard({ progress: p, label, lamports, caption, demo
     if (!list || !row) return;
     list.scrollTo({ top: row.offsetTop - (list.clientHeight - row.offsetHeight) / 2, behavior: reduce ? "instant" : "smooth" });
   }, [current, p.phase, reduce]);
-  const title = groupRequest
+  const title = feeReview ? "Review the final amount" : groupRequest
     ? (demoControls ? "Approve the demo claim" : "Review all in your wallet")
     : p.phase === "preparing"
       ? "Getting things ready"
@@ -115,7 +115,7 @@ export function WalletProgressCard({ progress: p, label, lamports, caption, demo
           ? `Approve ${current} of ${p.batchCount} in your wallet`
           : "Approve in your wallet"
         : "Claiming your SOL";
-  const sub = groupRequest
+  const sub = feeReview ? "Your wallet quoted a higher network fee. Check the new amount before sending." : groupRequest
     ? `Review all ${p.batchCount} transactions in one request. Each confirms separately.`
     : p.phase === "preparing"
       ? "Re-checking your accounts and building the transaction"
@@ -148,19 +148,14 @@ export function WalletProgressCard({ progress: p, label, lamports, caption, demo
         </AnimatePresence>
 
         {/* Amount */}
-        <div className="mx-auto mt-6 w-fit shrink-0 max-w-full rounded-2xl border border-[rgb(100_149_237/0.3)] bg-[rgb(100_149_237/0.07)] px-5 py-3">
+        {!feeReview && <div className="mx-auto mt-6 w-fit shrink-0 max-w-full rounded-2xl border border-[rgb(100_149_237/0.3)] bg-[rgb(100_149_237/0.07)] px-5 py-3">
           <p className="text-12 text-meta">{label}</p>
           <p className="mt-1 break-words font-mono text-32 leading-none text-accent-ink">
             {lamports > 0 && "+"}<AnimatedNumber value={lamports} format={formatReturn} />
             <span className="ml-1.5 text-14 text-accent-dim">SOL</span>
           </p>
-          <p className="mt-1 text-12 text-meta tnum">
-            {caption}
-            {p.phase === "signing" && rentFeeLamports > 0 && (
-              <span className="block">SolCleanup · {formatSol(rentFeeLamports, 9)} SOL ({FEE_PERCENT_LABEL} of rent)</span>
-            )}
-          </p>
-        </div>
+          <p className="mt-1 text-12 text-meta tnum">{caption}</p>
+        </div>}
 
         {/* Step tracker */}
         <ol className="mx-auto mt-6 flex w-full max-w-[320px] items-center" aria-label="Progress">
@@ -196,7 +191,7 @@ export function WalletProgressCard({ progress: p, label, lamports, caption, demo
         </ol>
 
         {/* Live transactions */}
-        {p.batchCount > 0 && (multi || p.phase !== "preparing") && (
+        {!feeReview && p.batchCount > 0 && (multi || p.phase !== "preparing") && (
           <ul ref={transactions} aria-label="Approval progress" className="relative mx-auto mt-6 max-h-36 min-h-12 w-full max-w-[360px] divide-y divide-line overflow-y-auto overscroll-contain rounded-2xl border border-line bg-base text-left text-14">
             {Array.from({ length: p.batchCount }, (_, i) => {
               // Transactions run in order, so outcome i belongs to transaction i.
@@ -240,7 +235,7 @@ export function WalletProgressCard({ progress: p, label, lamports, caption, demo
         )}
 
       </div>
-      {p.phase === "signing" && (demoControls ?? (
+      {p.phase === "signing" && (feeReview ?? demoControls ?? (
         <p className="mx-auto mt-6 max-w-[320px] text-12 text-meta">Approve within about a minute, or your wallet will expire the request and you&apos;ll need to slide again.</p>
       ))}
     </div>

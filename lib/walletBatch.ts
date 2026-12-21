@@ -1,7 +1,7 @@
 import { ed25519 } from "@noble/curves/ed25519";
 import type { Adapter } from "@solana/wallet-adapter-base";
 import { ComputeBudgetProgram, type Connection, MessageV0, VersionedTransaction } from "@solana/web3.js";
-import { CU_SIMULATION_LIMIT } from "./config";
+import { CU_SIMULATION_LIMIT, LAMPORTS_PER_SIGNATURE } from "./config";
 import type { SigningWallet } from "./close";
 import { isUserRejection } from "./errors";
 import { sizeIssue, V0_PACKET_BYTES } from "./walletBudget";
@@ -112,6 +112,24 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
 
 export type NetworkFeeChange = { index: number; before: number; after: number; net: number };
 export type ConfirmNetworkFee = (changes: NetworkFeeChange[]) => Promise<boolean>;
+// One base signature's worth of headroom for the entire selection. The
+// confirmation screen shows the full ceiling before the wallet opens.
+export const networkFeeLimit = (estimate: number) => estimate + LAMPORTS_PER_SIGNATURE;
+
+export function reviewedNetworkFees(estimate: number | undefined, ask: ConfirmNetworkFee,
+  onAccepted: (increase: number) => void): ConfirmNetworkFee {
+  // No prior review means no allowance. Keep the budget local to this run,
+  // including when the wallet signs one transaction at a time.
+  let remaining = estimate === undefined ? 0 : networkFeeLimit(estimate) - estimate;
+  return async changes => {
+    const increase = changes.reduce((sum, item) => sum + item.after - item.before, 0);
+    if (!Number.isSafeInteger(increase) || increase <= 0) return false;
+    if (increase > remaining && !await ask(changes)) return false;
+    remaining = Math.max(0, remaining - increase);
+    onAccepted(increase);
+    return true;
+  };
+}
 export type FeeQuote = { fee: number; net: number; swapRent?: number; adjustedFee?: number; refreshedBlockhash?: string };
 type FeeCheck = { connection: Connection; current: () => boolean; quotes: FeeQuote[] };
 

@@ -1,0 +1,171 @@
+.root {
+  --bed: #e1e1e4;
+  --ink: #67676c;
+  --shine: #202025;
+  --shade: 18 18 25;
+  position: relative;
+  isolation: isolate;
+  container-type: inline-size;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:global([data-theme="dark"]) .root {
+  --bed: #2a2a2c;
+  --ink: #a6a6ab;
+  --shine: #fff;
+  --shade: 0 0 0;
+}
+
+.root[data-disabled="true"] { opacity: 0.52; }
+
+.track, .status, .label {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  font-weight: 500;
+  font-size: clamp(13px, 5.3cqi, 16px);
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.track {
+  border-radius: 999px;
+  background: var(--bed);
+}
+
+.label {
+  left: 54px;
+  right: 6px;
+  padding-inline: 6px;
+  justify-content: center;
+  text-align: center;
+  text-wrap: balance;
+  color: var(--ink);
+}
+
+.status {
+  inset-inline: 9px 62px;
+  color: var(--text-hi);
+  opacity: 0;
+}
+
+.root[data-done="true"] .status { opacity: 1; }
+
+.thumb {
+  position: absolute;
+  inset: 3px auto auto 3px;
+  width: 50px;
+  height: 50px;
+  border-radius: 50%;
+  cursor: grab;
+  touch-action: pan-y pinch-zoom;
+  -webkit-tap-highlight-color: transparent;
+  padding: 0;
+  background: transparent;
+}
+.thumb:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 3px; }
+.thumb:disabled { cursor: not-allowed; }
+.root[data-done="true"] .thumb { cursor: default; }
+.root[data-held="true"] .thumb { cursor: grabbing; }
+
+.disc, .frost, .rim, .glass, .icon {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.disc {
+  box-shadow: 0 9px 14px -5px rgb(var(--shade) / 0.19), 0 2px 4px -2px rgb(var(--shade) / 0.1);
+}
+.frost {
+  background:
+    linear-gradient(90deg, #ffffff09 14%, #ffffff73 49%, transparent 75%),
+    radial-gradient(circle at 50% 52%, #fff 12%, #fafafa 35%, #ededee 58%, #fff 70%);
+}
+.rim {
+  background:
+    radial-gradient(ellipse at 76% 94%, #fff8, transparent 38%),
+    linear-gradient(130deg, #fff6, transparent 38%, transparent 62%, #ffffff52);
+  box-shadow: inset 1.5px 1.5px 1.5px #fff, inset 2.5px 2.5px 2px #1112,
+    inset -2px -1px 1px #fffe, inset -3px -3px 4px #fff7;
+}
+.icon {
+  display: grid;
+  place-items: center;
+  color: #18181a;
+}
+
+/* A 70px lens around a 50px thumb, centred on the 56px track. */
+.glass {
+  overflow: hidden;
+  opacity: 0;
+  background: var(--bg-raised);
+}
+.optics {
+  position: absolute;
+  inset: -10px;
+  transform: scale(calc(50 / 70));
+  overflow: hidden;
+}
+.optics .track {
+  inset: 7px auto auto 7px;
+  width: 100cqi;
+  height: 56px;
+}
+
+.root[data-done="true"] .frost { background: var(--accent, #6495ed); }
+.root[data-done="true"] .icon { color: var(--on-accent); }
+.root[data-done="true"] .rim { opacity: 0.62; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .root[data-disabled="false"] .label {
+    background: linear-gradient(95deg, var(--ink) 40%, var(--shine) 50%, var(--ink) 60%);
+    background-size: 260% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    animation: sweep 2.85s linear infinite;
+  }
+  .disc {
+    transition: transform 410ms cubic-bezier(.2, 1.53, .34, 1), box-shadow 240ms;
+  }
+  .glass, .frost, .icon, .rim { transition: opacity 145ms ease, color 140ms; }
+  .root[data-held="true"] .disc {
+    transform: scale(1.4);
+    box-shadow: 0 9px 16px -4px rgb(var(--shade) / 0.26), 0 2px 4px -1px rgb(var(--shade) / 0.14);
+  }
+  .root[data-held="true"] .glass { opacity: 1; }
+  .root[data-held="true"] .frost { opacity: 0; }
+  .root[data-held="true"] .icon { opacity: 0; }
+  .root[data-held="true"] .rim {
+    background: linear-gradient(150deg, #fff6, transparent 33%, transparent 70%, #fff4);
+    box-shadow: inset 0 0 0 .75px #fff9, inset 1px 1px 1px white,
+      inset -1px -1px 1px #fffe, inset 0 2px 3px #13132330,
+      inset 0 -2px 4px #fff8, inset 2px 0 2px #fda5d041, inset -2px 0 2px #8dcfff66;
+  }
+  .root[data-done="true"] .status { animation: reveal 200ms 90ms both; }
+  .root[data-done="true"] .icon { animation: check 270ms both; }
+}
+
+@keyframes sweep {
+  0% { background-position: 100% 0; }
+  78%, 100% { background-position: 0% 0; }
+}
+@keyframes reveal {
+  from { opacity: 0; transform: translateX(10px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes check {
+  0% { opacity: 0; transform: scale(.5); }
+  70% { opacity: 1; transform: scale(1.18); }
+  100% { transform: none; }
+}
+
+@media (forced-colors: active) {
+  .track, .thumb { border: 1px solid ButtonText; }
+  .root[data-disabled="false"] .label { color: ButtonText; animation: none; }
+  .icon { color: ButtonText; }
+}

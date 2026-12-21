@@ -1,181 +1,234 @@
 "use client";
 
-/**
- * Slide-to-confirm. Drag the knob to the end (or focus it and press Enter /
- * Space) to fire onConfirm once. Short of 90% it springs back. Changing
- * resetKey returns the knob to the start, e.g. after the flow is cancelled.
- *
- * Look: at rest the knob is a glossy pill. Pressed, it lifts into a glass
- * lens, bigger than the track, that magnifies the label it passes over (the
- * lens holds a copy of the label lined up with the track, so its own swell is
- * the magnification). At the end the lens settles into a cornflower knob with
- * a check and the track draws in around it. Reduced motion: no lens.
- */
-import { animate, motion, useMotionValue, useReducedMotion, useSpring, useTransform } from "framer-motion";
+import { animate, motion, useMotionValue, useTransform } from "framer-motion";
 import { Check, ChevronsRight } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
+import styles from "./SlideToConfirm.module.css";
 
-const KNOB = 48;
-const PAD = 4;
-const SETTLE = { type: "spring" as const, stiffness: 400, damping: 36 };
+const HEIGHT = 56;
+const THRESHOLD = 0.9;
+const clamp = (value: number) => Math.max(0, Math.min(1, value));
 
-export function SlideToConfirm({
-  label,
-  onConfirm,
-  disabled = false,
-  resetKey,
-  className = "",
-  doneLabel = "Preparing your claim…",
-}: {
+// A single shared normal map for all lenses. Red and green are horizontal and
+// vertical offsets. Magnify the centre, then reverse the bend at the bevel.
+let mapURL: string | undefined;
+function lensMap() {
+  if (mapURL) return mapURL;
+  const size = 160;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const image = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (2 * x + 1) / size - 1;
+      const v = (2 * y + 1) / size - 1;
+      const r = Math.hypot(u, v);
+      const bend = -0.32 + 0.72 * Math.pow(Math.min(1, r), 6);
+      const i = (y * size + x) * 4;
+      image.data[i] = 127.5 + 255 * u * bend;
+      image.data[i + 1] = 127.5 + 255 * v * bend;
+      image.data[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+  mapURL = canvas.toDataURL();
+  return mapURL;
+}
+
+type Props = {
   label: string;
   onConfirm: () => void;
   disabled?: boolean;
   resetKey?: unknown;
   className?: string;
   doneLabel?: string;
-}) {
-  const reduce = useReducedMotion();
-  const track = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
+};
+
+export function SlideToConfirm({
+  label, onConfirm, disabled = false, resetKey, className = "", doneLabel = "Preparing your claim…",
+}: Props) {
+  const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const drag = useRef<{ id: number; start: number; range: number } | null>(null);
+  const heldKey = useRef<string | null>(null);
+  const locked = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
+  const confirm = useRef(onConfirm);
+  const [held, setHeld] = useState(false);
   const [done, setDone] = useState(false);
-  const max = Math.max(0, width - KNOB - PAD * 2);
+  const [reduce, setReduce] = useState(false);
+  const filterId = "lens-" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const [map, setMap] = useState<string>();
 
-  const x = useMotionValue(0);
-  const bedLeft = useMotionValue(0);
-  const lens = useSpring(0, { stiffness: 420, damping: 26, mass: 0.8 });
+  const progress = useMotionValue(0);
+  const range = useMotionValue(0);
+  const x = useTransform(() => clamp(progress.get()) * range.get());
+  const offset = useTransform(() => -clamp(progress.get()) * range.get());
+  // Anchor the far cap. The track catches up to the thumb in the final third.
+  const clipPath = useTransform(() => {
+    const t = clamp((progress.get() - 0.48) / 0.52);
+    return `inset(0 0 0 ${range.get() * t * t}px round 999px)`;
+  });
+  const trackOpacity = useTransform(progress, [0, 0.6, 0.9, 1], [1, 1, 0.6, 0]);
+  const textOpacity = useTransform(progress, [0, 0.52, 0.91], [1, 1, 0]);
 
-  useLayoutEffect(() => {
-    const el = track.current;
-    if (!el) return;
-    const measure = () => setWidth(el.clientWidth);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
+  useLayoutEffect(() => { confirm.current = onConfirm; });
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => {
+      setReduce(media.matches);
+      if (!media.matches) setMap(lensMap());
+    };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const el = root.current!;
+    const measure = () => {
+      const next = Math.max(0, el.clientWidth - HEIGHT);
+      if (drag.current && next !== drag.current.range) {
+        drag.current = null;
+        setHeld(false);
+        progress.jump(0);
+      }
+      range.set(next);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [range, progress]);
+
+  // Cancel both a gesture and an in-flight landing when selection/gating changes.
+  useLayoutEffect(() => {
+    locked.current = false;
+    setHeld(false);
     setDone(false);
-    lens.set(0);
-    void animate(x, 0, SETTLE);
-    void animate(bedLeft, 0, SETTLE);
-  }, [resetKey, x, bedLeft, lens]);
+    progress.jump(0);
+    return () => {
+      window.clearTimeout(timer.current);
+      progress.stop();
+      heldKey.current = null;
+      const pointer = drag.current;
+      drag.current = null;
+      if (pointer && button.current?.hasPointerCapture(pointer.id)) button.current.releasePointerCapture(pointer.id);
+    };
+  }, [disabled, resetKey, label, progress]);
 
-  // Lens: swells past the track, the solid face clears to glass, the shadow drops further.
-  const scale = useTransform(lens, (l) => 1 + l * 0.32);
-  const face = useTransform(lens, (l) => 1 - l);
-  const icon = useTransform(lens, (l) => 1 - l * 0.9);
-  const glass = useTransform(lens, (l) => Math.min(1, l * 1.5));
-  const lift = useTransform(lens, (l) => `0 ${6 + l * 10}px ${14 + l * 16}px -${4 + l * 2}px rgb(var(--shadow-ink) / ${0.32 + l * 0.12})`);
-  // The label stays readable until the knob is most of the way across.
-  const labelOpacity = useTransform(x, [max * 0.55, Math.max(1, max * 0.92)], [1, 0]);
-  // The copy inside the lens is the label, offset so it lines up with the track.
-  const copyX = useTransform(x, (v) => -(v + PAD));
+  function cancel() {
+    if (locked.current) return;
+    const pointer = drag.current;
+    drag.current = null;
+    heldKey.current = null;
+    setHeld(false);
+    if (pointer && button.current?.hasPointerCapture(pointer.id)) button.current.releasePointerCapture(pointer.id);
+    if (reduce) progress.jump(0);
+    else void animate(progress, 0, { type: "spring", stiffness: 435, damping: 30, velocity: 0 });
+  }
 
-  const press = (on: boolean) => {
-    if (reduce || disabled || done) return;
-    lens.set(on ? 1 : 0);
-  };
-
-  const complete = () => {
-    if (done || disabled) return;
+  function complete() {
+    if (disabled || locked.current) return;
+    locked.current = true;
+    setHeld(false);
     setDone(true);
-    lens.set(0);
-    void animate(bedLeft, max, { type: "spring", stiffness: 300, damping: 32, delay: 0.05 });
-    void animate(x, max, SETTLE).then(onConfirm);
-  };
-
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      complete();
+    if (reduce) {
+      progress.jump(1);
+      confirm.current();
+    } else {
+      void animate(progress, 1, { duration: 0.21, ease: [0.2, 0.8, 0.25, 1] });
+      timer.current = window.setTimeout(() => confirm.current(), 320);
     }
-  };
+  }
+
+  function begin(e: PointerEvent<HTMLButtonElement>) {
+    if (disabled || locked.current || drag.current || heldKey.current || !e.isPrimary || e.button !== 0) return;
+    const distance = range.get();
+    if (distance <= 0) return;
+    progress.stop();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag.current = { id: e.pointerId, start: e.clientX - x.get(), range: distance };
+    setHeld(true);
+  }
+
+  function move(e: PointerEvent<HTMLButtonElement>) {
+    const pointer = drag.current;
+    if (pointer?.id === e.pointerId) progress.set(clamp((e.clientX - pointer.start) / pointer.range));
+  }
+
+  function release(e: PointerEvent<HTMLButtonElement>) {
+    if (drag.current?.id !== e.pointerId) return;
+    move(e);
+    drag.current = null;
+    if (progress.get() >= THRESHOLD) complete();
+    else cancel();
+  }
+
+  // The lens sees an aligned copy of the entire track, including the rounded
+  // ends. Only its small circular viewport is filtered, even on wide screens.
+  const track = (copy: boolean) => (
+    <motion.span aria-hidden className={styles.track}
+      style={{ clipPath, opacity: trackOpacity, x: copy ? offset : 0 }}>
+      <motion.span className={styles.label} style={{ opacity: textOpacity }}>{label}</motion.span>
+    </motion.span>
+  );
 
   return (
-    <div ref={track} className={`relative h-14 select-none ${disabled ? "opacity-50" : ""} ${className}`}>
-      {/* What happened, uncovered as the track draws in */}
-      <motion.span
-        aria-hidden={!done}
-        role="status"
-        initial={false}
-        animate={{ opacity: done ? 1 : 0, x: done ? 0 : 12 }}
-        transition={{ duration: 0.35, delay: done ? 0.2 : 0 }}
-        className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-2 text-14 font-medium text-hi"
-        style={{ right: KNOB + PAD * 3 }}
-      >
-        <span className="truncate">{done ? doneLabel : ""}</span>
-      </motion.span>
-
-      {/* The bed */}
-      <motion.div
-        aria-hidden
-        style={{ left: bedLeft }}
-        className="absolute inset-y-0 right-0 overflow-hidden rounded-full bg-overlay shadow-[inset_0_1px_2px_rgb(var(--shadow-ink)/0.12),inset_0_0_0_1px_var(--border)]"
-      >
-        <motion.span
-          style={{ opacity: labelOpacity }}
-          className="slide-shimmer absolute inset-y-0 left-0 flex items-center justify-center whitespace-nowrap pl-12 text-14 font-medium"
-        >
-          <span style={{ width: Math.max(0, width - 48) }} className="text-center">
-            {label}
-          </span>
-        </motion.span>
-      </motion.div>
-
-      {/* The knob */}
-      <motion.button
-        type="button"
-        aria-label={label}
-        disabled={disabled}
-        drag={disabled || done ? false : "x"}
-        dragConstraints={{ left: 0, right: max }}
-        dragElastic={0}
-        dragMomentum={false}
-        onPointerDown={() => press(true)}
-        onPointerUp={() => press(false)}
-        onPointerCancel={() => press(false)}
-        onDragEnd={() => {
-          press(false);
-          if (x.get() >= max * 0.9) complete();
-          else void animate(x, 0, { type: "spring", stiffness: 400, damping: 30 });
+    <div ref={root} className={`${styles.root} ${className}`} data-held={held} data-done={done}
+      data-disabled={disabled} style={{ height: HEIGHT }}>
+      <span role="status" className={styles.status}>{done ? doneLabel : ""}</span>
+      {track(false)}
+      <motion.button type="button" ref={button} aria-label={label} disabled={disabled} aria-disabled={disabled || done}
+        className={styles.thumb} style={{ x }}
+        onPointerDown={begin} onPointerMove={move} onPointerUp={release}
+        onPointerCancel={e => { if (drag.current?.id === e.pointerId) cancel(); }}
+        onLostPointerCapture={e => { if (drag.current?.id === e.pointerId) cancel(); }}
+        onBlur={cancel}
+        onKeyDown={e => {
+          if (e.key === "Escape") return cancel();
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          if (e.repeat || disabled || locked.current || drag.current || heldKey.current) return;
+          heldKey.current = e.key;
+          setHeld(true);
         }}
-        onKeyDown={onKey}
-        style={{ x, scale, width: KNOB, height: KNOB, top: PAD, left: PAD, boxShadow: lift }}
-        className="absolute z-10 cursor-grab rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-raised)] active:cursor-grabbing disabled:cursor-not-allowed"
+        onKeyUp={e => {
+          if (e.key !== heldKey.current) return;
+          e.preventDefault();
+          heldKey.current = null;
+          complete();
+        }}
+        onClick={e => {
+          // Assistive technology can activate the button without pointer events.
+          if (e.detail === 0 && !heldKey.current && !drag.current) complete();
+        }}
       >
-        {/* Solid face: glossy at rest, cornflower once claimed */}
-        <motion.span style={{ opacity: face }} className="absolute inset-0 overflow-hidden rounded-full">
-          <span className="absolute inset-0 rounded-full [background:var(--knob-face)] shadow-[inset_0_1px_0_rgb(255_255_255/0.9),inset_0_-2px_5px_rgb(var(--shadow-ink)/0.08),0_0_0_0.5px_rgb(var(--shadow-ink)/0.14)]" />
-          <motion.span
-            initial={false}
-            animate={{ opacity: done ? 1 : 0, scale: done ? 1 : 0.6 }}
-            transition={{ type: "spring", stiffness: 380, damping: 24 }}
-            className="absolute inset-0 rounded-full bg-accent shadow-[inset_0_1px_0_rgb(255_255_255/0.35)]"
-          />
-        </motion.span>
-
-        {/* Glass lens: a magnified copy of the label behind it */}
-        {!reduce && (
-          <motion.span
-            aria-hidden
-            style={{ opacity: glass }}
-            className="absolute inset-0 overflow-hidden rounded-full [background:var(--lens-glass)] shadow-[inset_0_1px_0_var(--lens-rim),inset_0_-1px_0_var(--lens-rim),inset_0_3px_8px_rgb(var(--shadow-ink)/0.16),inset_1px_0_1px_rgb(255_80_150/0.2),inset_-1px_0_1px_rgb(0_170_255/0.22),0_0_0_0.5px_rgb(var(--shadow-ink)/0.22)]"
-          >
-            <motion.span style={{ x: copyX, opacity: labelOpacity }} className="absolute -top-1 left-0 flex h-14 items-center whitespace-nowrap pl-12 text-14 font-medium text-hi">
-              <span style={{ width: Math.max(0, width - 48) }} className="text-center">
-                {label}
+        <span aria-hidden className={styles.disc}>
+          {!reduce && <>
+            {map && <svg width="0" height="0" className="absolute" focusable="false">
+              <defs>
+                <filter id={filterId} x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
+                  <feImage href={map} width="100%" height="100%" preserveAspectRatio="none" result="map" />
+                  <feDisplacementMap in="SourceGraphic" in2="map" scale="35" xChannelSelector="R" yChannelSelector="G" />
+                  <feGaussianBlur stdDeviation="0.38" />
+                </filter>
+              </defs>
+            </svg>}
+            <span className={styles.glass}>
+              <span className={styles.optics} style={{ filter: map ? `url(#${filterId})` : undefined }}>
+                {track(true)}
               </span>
-            </motion.span>
-          </motion.span>
-        )}
-
-        <motion.span
-          style={{ opacity: icon }}
-          className={`relative flex size-full items-center justify-center transition-colors duration-300 ${done ? "text-[var(--on-accent)]" : "text-accent-ink"}`}
-        >
-          {done ? <Check size={20} strokeWidth={2.5} aria-hidden /> : <ChevronsRight size={20} strokeWidth={2.25} aria-hidden />}
-        </motion.span>
+            </span>
+          </>}
+          <span className={styles.frost} />
+          <span className={styles.rim} />
+          <span className={styles.icon}>
+            {done ? <Check size={23} strokeWidth={3} /> : <ChevronsRight size={21} strokeWidth={2.8} />}
+          </span>
+        </span>
       </motion.button>
     </div>
   );

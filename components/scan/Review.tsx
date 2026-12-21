@@ -18,7 +18,7 @@ import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { WalletProgressCard } from "@/components/app/ExecutingCard";
 import { BurnConfirm } from "@/components/app/BurnConfirm";
 import { SelectionPreview } from "./SelectionPreview";
-import { useNetworkFeeReview } from "./NetworkFeeReview";
+import { NetworkFeeLimit, useNetworkFeeReview } from "./NetworkFeeReview";
 
 export function Review({ jobs, target, finish, onComplete }: {
   jobs: Job[]; target: string; finish: (refresh: boolean) => void; onComplete: (receipts: ClaimReceipt[]) => void;
@@ -26,11 +26,12 @@ export function Review({ jobs, target, finish, onComplete }: {
   const { connection } = useConnection();
   const adapter = useWallet();
   const { publicKey } = adapter;
-  const { confirmNetworkFee, feeDialog, extraFee, resetFee } = useNetworkFeeReview(publicKey?.toBase58());
+  const { beginFeeReview, feeReview, extraFee } = useNetworkFeeReview(publicKey?.toBase58());
   const { signTransaction, signAllTransactions, sendCreator } = claimMethods(adapter.wallet?.adapter, adapter);
   const [steps, setSteps] = useState<ReviewStep[]>([]);
   const grouped = !!signAllTransactions && steps.length > 1;
   const directCreator = !!sendCreator && steps.length === 1 && !!steps[0]?.preview.action.pumpCreator;
+  const estimatedFees = steps.reduce((sum, step) => sum + step.preview.fee, 0);
   const [prepared, setPrepared] = useState(0);
   const [error, setError] = useState("");
   const [blocked, setBlocked] = useState(false);
@@ -78,7 +79,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   async function sign(confirmBurn = false) {
     if (!matches || !publicKey || !steps.length || lock.current || confirmed.length || sent || error || (burns && !confirmBurn)) return;
     lock.current = true;
-    resetFee();
+    const confirmNetworkFee = beginFeeReview(directCreator ? undefined : estimatedFees);
 
     const current = () => active.current && !changed.current;
     try {
@@ -148,7 +149,6 @@ export function Review({ jobs, target, finish, onComplete }: {
       </div>
     );
   }
-  if (feeDialog) return feeDialog;
   if (phase && !wrongWallet) {
     const accounts = jobs.reduce((sum, job) => sum + (job.accounts?.length ?? 0), 0);
     const change = Number(reviewChange(steps)) - extraFee;
@@ -163,7 +163,7 @@ export function Review({ jobs, target, finish, onComplete }: {
             outcomes: confirmed.map((signature) => ({ ok: true, signature })), pendingSignature: sent,
           }}
           lamports={change}
-          rentFeeLamports={burns ? steps.reduce((sum, s) => sum + (s.preview.action.rentFee ?? 0), 0) : 0}
+          feeReview={feeReview}
           label={swaps ? "Minimum SOL change" : directCreator || tokens || change <= 0 ? "Estimated SOL change" : "You'll receive"}
           caption={tokens ? "Token payouts are separate" : caption}
         />
@@ -179,7 +179,10 @@ export function Review({ jobs, target, finish, onComplete }: {
       <Modal open bare title="Burn tokens and claim" onClose={() => finish(false)}>
         <BurnConfirm accounts={jobs.flatMap((job) => job.accounts ?? [])}
           onCancel={() => finish(false)} onConfirm={() => void sign(true)}
-          summary={<SelectionPreview grouped={grouped} steps={steps} compact />} />
+          summary={<>
+            <SelectionPreview grouped={grouped} steps={steps} compact />
+            <NetworkFeeLimit estimate={estimatedFees} />
+          </>} />
       </Modal>
     );
   }
@@ -197,9 +200,9 @@ export function Review({ jobs, target, finish, onComplete }: {
         : error ? <p role="alert" className="text-14 text-warn">{error} {submitted && "Check the transactions below and rescan for remaining items."}</p>
         : <>
           <SelectionPreview grouped={grouped} steps={steps} />
-          {directCreator && <p className="mt-2 text-12 text-mid">
+          {directCreator ? <p className="mt-2 text-12 text-mid">
             Check the final network fee in Solflare. Approving sends this claim immediately.
-          </p>}
+          </p> : <NetworkFeeLimit estimate={estimatedFees} />}
         </>}
       {confirmed.map((sig, i) => (
         <a key={sig} className="mt-3 flex items-center gap-1 text-14 text-accent-ink" href={solscanTx(sig)} target="_blank" rel="noopener noreferrer">Confirmed {i + 1} · {shortAddress(sig)} <ArrowUpRight size={14} /></a>

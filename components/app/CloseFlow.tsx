@@ -12,9 +12,11 @@ import { formatAmount, formatSol, formatUsd, plural, shortAddress } from "@/lib/
 import type { CloseState } from "@/hooks/useClose";
 import { BurnConfirm } from "./BurnConfirm";
 import { ExecutingCard } from "./ExecutingCard";
+import { NetworkFeeLimit } from "@/components/scan/NetworkFeeReview";
 import type { Plan } from "@/lib/close";
 
 interface Props {
+  feeReview?: React.ReactNode;
   state: CloseState;
   owner: string;
   solPriceUsd: number | null;
@@ -23,7 +25,7 @@ interface Props {
   onDeselect: (addresses: string[]) => void;
 }
 
-export function CloseFlow({ state, owner, solPriceUsd, onConfirm, onCancel, onDeselect }: Props) {
+export function CloseFlow({ state, owner, solPriceUsd, onConfirm, onCancel, onDeselect, feeReview }: Props) {
   return (
     <>
       <Modal open={state.status === "checking"} title="Preparing" dismissible={false}>
@@ -79,12 +81,14 @@ export function CloseFlow({ state, owner, solPriceUsd, onConfirm, onCancel, onDe
         {state.status === "review" && <BurnConfirm accounts={state.plan.ready.flatMap((batch) => batch.accounts)}
           onConfirm={() => onConfirm(state.plan)} onCancel={onCancel}
           summary={<>
-            You get <span className="font-mono text-accent-ink tnum">{formatSol(state.plan.totals.netLamports)} SOL</span>
+            Estimated return <span className="font-mono text-accent-ink tnum">{formatSol(state.plan.totals.netLamports, 9)} SOL</span>
+            {state.plan.totals.feeLamports > 0 && <p>SolCleanup fee {formatSol(state.plan.totals.feeLamports, 9)} SOL</p>}
+            <NetworkFeeLimit estimate={state.plan.totals.networkFeeLamports} />
           </>} />}
       </Modal>
 
       <Modal open={state.status === "executing"} title="Claiming your SOL" dismissible={false} bare>
-        {state.status === "executing" && <ExecutingCard progress={state.progress} plan={state.plan} />}
+        {state.status === "executing" && <ExecutingCard progress={state.progress} plan={state.plan} feeReview={feeReview} />}
       </Modal>
 
       <Modal

@@ -14,6 +14,7 @@ export default function SlideLab() {
   const [count, setCount] = useState(0);
   const [last, setLast] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
+  const [disabled, setDisabled] = useState(false);
   if (process.env.NODE_ENV === "production") notFound();
 
   const confirm = (where: string) => {
@@ -26,12 +27,15 @@ export default function SlideLab() {
       <h1 className="text-32 font-medium text-hi">Slide to claim · test</h1>
       <p className="mt-2 text-14 text-mid">
         Local test page. Sliding does nothing real, it only counts. Drag the knob all the way, let go early to see it spring back, or focus
-        it and press Enter.
+        it and press Enter or Space.
       </p>
 
       <div className="mt-6 flex flex-wrap items-center gap-3">
         <Button variant="secondary" onClick={() => setResetKey((k) => k + 1)}>
           Reset sliders
+        </Button>
+        <Button variant="secondary" onClick={() => setDisabled((d) => !d)}>
+          {disabled ? "Enable review" : "Disable review"}
         </Button>
         <p className="text-14 text-mid" aria-live="polite">
           Confirmed <span className="font-mono text-hi tnum">{count}</span> {count === 1 ? "time" : "times"}
@@ -50,7 +54,7 @@ export default function SlideLab() {
             </p>
             <p className="mt-0.5 text-12 text-meta">3 accounts</p>
           </div>
-          <SlideToConfirm className="w-full sm:w-[340px]" label="Slide to claim 0.0021 SOL" resetKey={`bar-${resetKey}`} onConfirm={() => confirm("claim bar")} />
+          <SlideToConfirm className="w-full sm:w-[340px]" label="Slide to review selection" disabled={disabled} resetKey={`bar-${resetKey}`} onConfirm={() => confirm("claim bar")} />
         </div>
       </section>
 
