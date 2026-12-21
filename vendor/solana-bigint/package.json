@@ -1,0 +1,6 @@
+{
+  "name": "@solcleanup/solana-bigint",
+  "version": "1.2.0",
+  "private": true,
+  "main": "index.js"
+}
