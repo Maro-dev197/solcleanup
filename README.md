@@ -198,14 +198,12 @@ selections split into separately simulated transactions.
 - accounts whose close authority is someone other than the owner;
 - Token-2022 accounts holding a confidential balance;
 - accounts whose mint can't be read, or whose balance can't be read;
-- wrapped SOL accounts that still hold SOL.
+- funded wrapped SOL accounts on both token programs
+- funded liquid staking and LP tokens identified by mint, authority or name
+- discovered DeFi position NFTs, including positions with no claimable rewards
 
-**Protected: never selected for you; the user can tick them one by one to
-burn and close, and confirms each burn by name before the wallet opens:**
+**Require individual review**
 
-- liquid staking tokens (mSOL, JitoSOL, bSOL, INF, JupSOL, stSOL, hSOL);
-- LP tokens: Raydium AMM v4 and CPMM pools (matched by mint authority) and
-  Orca, Meteora and other pools (matched by name);
 - NFTs and compressed NFTs;
 - any balance without a reliable price;
 - any balance worth **$2 or more**.
@@ -267,6 +265,21 @@ Fill in `.env.local` (every variable is documented in
 | `RPC_URL` | Dedicated server RPC for portfolio, referral verification and shareable check pages. Keep the server key separate from the domain-restricted browser key. |
 | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | Referrals and rate limits (schema in [`supabase/migrations`](supabase/migrations)). Optional in development. |
 | `RATE_LIMIT_SALT` | Any long random string. |
+| `TRUSTED_PROXY_PLATFORM` | Set to the actual proxy. Vercel and Netlify can be detected from their server environment flags. See .env.example. |
+
+Run migrations in order through [0007_admin_nonces.sql](supabase/migrations/0007_admin_nonces.sql)
+before releasing the admin sign-in update. New logins fail closed if the nonce store
+is unavailable. Connect the admin wallet and open `/control-room` directly. The Admin
+tab appears after sign-in. Rotate the session secret to invalidate existing cookies.
+
+Use `npm ci` with the committed lockfile and include `vendor/solana-bigint` in the
+build context. It implements the unsigned integer conversions used by the SPL
+layout dependency in JavaScript. Run `npm run test:security` after dependency updates.
+
+Only trust a proxy that overwrites its client IP header and prevents direct access
+to the origin. With no trusted proxy, requests share an anonymous rate limit.
+A configured proxy with a missing or invalid IP will cause a 403. Verify the host
+on a preview deployment before switching traffic.
 
 Without `NEXT_PUBLIC_RPC_URL`, development builds route RPC calls through
 `app/api/rpc`, a read/simulate/send allowlist proxy to the public RPC that
