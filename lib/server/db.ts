@@ -3,6 +3,7 @@
  * reach the browser (no NEXT_PUBLIC_ prefix). Tables have RLS on with no
  * policies, so only this key can read or write them.
  */
+import { dedicatedRpc } from "./rpcConfig";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 let client: SupabaseClient | null | undefined;
@@ -16,6 +17,7 @@ export function db(): SupabaseClient | null {
   return client;
 }
 
-/** Server-side RPC: a private key-bearing URL if set, else the browser one, else public mainnet. */
-export const serverRpcUrl = () =>
-  process.env.RPC_URL || process.env.NEXT_PUBLIC_RPC_URL || "https://api.mainnet-beta.solana.com";
+export function serverRpcUrl() {
+  const url = process.env.RPC_URL;
+  return url && dedicatedRpc(url) ? url : "https://api.mainnet-beta.solana.com";
+}
