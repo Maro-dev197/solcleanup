@@ -6,6 +6,7 @@
  * Finding and proving them needs an RPC with the DAS API (e.g. Helius). On an
  * RPC without it, cNFTs are simply not listed.
  */
+import { remoteTokenImage } from "./tokenImage";
 import { type Connection, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 
 export const BUBBLEGUM_PROGRAM_ID = new PublicKey("BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY");
@@ -95,7 +96,7 @@ export async function fetchCnfts(connection: Connection, owner: string, preloade
       {
         id: String(it.id),
         name: typeof meta.name === "string" ? meta.name : "",
-        image: typeof links.image === "string" ? links.image : null,
+        image: remoteTokenImage(links.image),
         tree: String(c.tree),
         leafId: Number(c.leaf_id),
         dataHash: String(c.data_hash),
