@@ -4,6 +4,7 @@
  * Every function degrades gracefully: on failure or when its time budget runs
  * out it returns what it has, and a missing price is always treated as unpriced.
  */
+import { delay } from "./abort";
 import { JUPITER_PRICE_URL, JUPITER_TOKENS_URL, WSOL_MINT } from "./config";
 
 export interface TokenMeta {
@@ -26,7 +27,6 @@ const CONCURRENCY = 3;
  */
 const DEFAULT_BUDGET_MS = 6_000;
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Jupiter's public API rate-limits bursts. All lanes share one cooldown, so a
@@ -35,19 +35,20 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let cooldownUntil = 0;
 
 /** GET JSON with a timeout. Retries on 429 / 5xx until `deadline`, then gives up. */
-async function fetchJson(url: string, deadline: number): Promise<unknown> {
+async function fetchJson(url: string, deadline: number, signal?: AbortSignal): Promise<unknown> {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     const wait = cooldownUntil - Date.now();
     if (wait > 0) {
       if (Date.now() + wait >= deadline) throw new Error("Out of time");
-      await sleep(wait);
+      await delay(wait, signal);
     }
     const left = deadline - Date.now();
     if (left <= 0) throw new Error("Out of time");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.min(TIMEOUT_MS, left));
     try {
-      const res = await fetch(url, { signal: controller.signal, headers: { accept: "application/json" } });
+      const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, headers: { accept: "application/json" } });
       if (res.status === 429 || res.status >= 500) {
         // Wait exactly until the window resets when the API says when (server side);
         // browsers usually can't read that header, so fall back to Retry-After, then
@@ -74,10 +75,10 @@ async function fetchJson(url: string, deadline: number): Promise<unknown> {
 }
 
 /** Run async tasks with bounded concurrency (public APIs rate-limit bursts). */
-async function runLimited<T>(items: T[], worker: (item: T) => Promise<void>, deadline = Infinity): Promise<void> {
+async function runLimited<T>(items: T[], worker: (item: T) => Promise<void>, deadline = Infinity, signal?: AbortSignal): Promise<void> {
   let next = 0;
   const lanes = Array.from({ length: Math.min(CONCURRENCY, items.length) }, async () => {
-    while (next < items.length && Date.now() < deadline) {
+    while (!signal?.aborted && next < items.length && Date.now() < deadline) {
       const item = items[next++] as T;
       await worker(item);
     }
@@ -104,13 +105,13 @@ function readPrice(entry: unknown): number | null {
 /**
  * USD prices for the given mints. Mints without a price are absent from the map.
  */
-export async function fetchPrices(mints: string[], budgetMs = DEFAULT_BUDGET_MS): Promise<Map<string, number>> {
+export async function fetchPrices(mints: string[], budgetMs = DEFAULT_BUDGET_MS, signal?: AbortSignal): Promise<Map<string, number>> {
   const prices = new Map<string, number>();
   const unique = [...new Set(mints)];
   const deadline = Date.now() + budgetMs;
   await runLimited(chunk(unique, PRICE_CHUNK), async (ids) => {
       try {
-        const body = await fetchJson(`${JUPITER_PRICE_URL}?ids=${ids.join(",")}`, deadline);
+        const body = await fetchJson(`${JUPITER_PRICE_URL}?ids=${ids.join(",")}`, deadline, signal);
         // v3 returns { [mint]: {...} }, v2 returned { data: { [mint]: {...} } }
         const map = isRecord(body) && isRecord(body.data) ? body.data : body;
         if (!isRecord(map)) return;
@@ -121,7 +122,7 @@ export async function fetchPrices(mints: string[], budgetMs = DEFAULT_BUDGET_MS)
       } catch {
         // Price unavailable — callers treat missing prices conservatively.
       }
-  }, deadline);
+  }, deadline, signal);
   return prices;
 }
 
@@ -131,13 +132,13 @@ export async function fetchSolPrice(): Promise<number | null> {
 }
 
 /** Symbol, name and logo for the given mints. */
-export async function fetchTokenMeta(mints: string[], budgetMs = DEFAULT_BUDGET_MS): Promise<Map<string, TokenMeta>> {
+export async function fetchTokenMeta(mints: string[], budgetMs = DEFAULT_BUDGET_MS, signal?: AbortSignal): Promise<Map<string, TokenMeta>> {
   const meta = new Map<string, TokenMeta>();
   const unique = [...new Set(mints)];
   const deadline = Date.now() + budgetMs;
   await runLimited(chunk(unique, TOKEN_CHUNK), async (ids) => {
       try {
-        const body = await fetchJson(`${JUPITER_TOKENS_URL}?query=${ids.join(",")}`, deadline);
+        const body = await fetchJson(`${JUPITER_TOKENS_URL}?query=${ids.join(",")}`, deadline, signal);
         if (!Array.isArray(body)) return;
         for (const t of body) {
           if (!isRecord(t) || typeof t.id !== "string") continue;
@@ -151,6 +152,6 @@ export async function fetchTokenMeta(mints: string[], budgetMs = DEFAULT_BUDGET_
       } catch {
         // Metadata is cosmetic; the table falls back to the mint address.
       }
-  }, deadline);
+  }, deadline, signal);
   return meta;
 }
