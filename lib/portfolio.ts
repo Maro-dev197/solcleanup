@@ -58,14 +58,17 @@ export async function loadClaimDetails(
 
 // Rewards paid in tokens may touch only the treasury's receiving ATA,
 // without mentioning its owner in the transaction keys.
-let rewardIndex: { at: number; signatures: Set<string>; oldestSlot: number } | undefined;
+const MAX_PAGES = 5;
+let rewardIndex: { at: number; complete: boolean; signatures: Set<string>; oldestSlot: number } | undefined;
 async function rewardSignatures(connection: Connection, signal: AbortSignal) {
   if (rewardIndex && Date.now() - rewardIndex.at < 60_000) return rewardIndex;
   const fee = new PublicKey(FEE_WALLET);
   const signatures = new Set<string>();
 
   let oldestSlot = Infinity;
-  for (const program of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+  let pages = 0;
+  let complete = true;
+  programs: for (const program of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
     signal.throwIfAborted();
     const programId = new PublicKey(program);
     const { value } = await connection.getTokenAccountsByOwner(fee, { programId }, "confirmed");
@@ -74,6 +77,7 @@ async function rewardSignatures(connection: Connection, signal: AbortSignal) {
       if (!pubkey.equals(getAssociatedTokenAddressSync(mint, fee, false, programId))) continue;
       let before: string | undefined;
       do {
+        if (++pages > 2 * MAX_PAGES) { complete = false; break programs; }
         signal.throwIfAborted();
         const page = await connection.getSignaturesForAddress(pubkey, { before, limit: 1000 }, "confirmed");
         for (const item of page)
@@ -85,7 +89,7 @@ async function rewardSignatures(connection: Connection, signal: AbortSignal) {
       } while (before);
     }
   }
-  rewardIndex = { at: Date.now(), signatures, oldestSlot };
+  rewardIndex = { at: Date.now(), signatures, oldestSlot, complete };
   return rewardIndex;
 }
 
@@ -118,15 +122,19 @@ export async function additionalActivity(
       if (group.some((sig) => !seen.has(sig))) throw new Error("Incomplete token history");
     }
   };
-  const { signatures: fees, oldestSlot } = await rewardSignatures(connection, signal);
-  if (!fees.size) return;
+  const { signatures: fees, oldestSlot, complete } = await rewardSignatures(connection, signal);
+  if (!fees.size) return complete;
   const key = new PublicKey(wallet);
   let before: string | undefined;
-  for (;;) {
+  for (let i = 0; i < MAX_PAGES; i++) {
     signal.throwIfAborted();
     const page = await connection.getSignaturesForAddress(key, { before, limit: 1000 }, "confirmed");
-    await read(page.filter((item) => !item.err && fees.has(item.signature)).map((item) => item.signature));
-    if (page.length < 1000 || page.at(-1)!.slot < oldestSlot) return;
+    const matches = page.filter(item => !item.err && fees.has(item.signature)).map(item => item.signature);
+    const remaining = 100 - seen.size;
+    await read(matches.slice(0, remaining));
+    if (matches.length > remaining) return false;
+    if (page.length < 1000 || page.at(-1)!.slot < oldestSlot) return complete;
     before = page.at(-1)?.signature;
   }
+  return false;
 }
