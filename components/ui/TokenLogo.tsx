@@ -1,12 +1,14 @@
 "use client";
 
+import { tokenImage } from "@/lib/tokenImage";
 import { useState } from "react";
 
 /** Token logo with a neutral monogram fallback. Plain <img>: hosts vary. */
 export function TokenLogo({ src, label, size = 24 }: { src: string | null; label: string; size?: number }) {
-  const [failed, setFailed] = useState(false);
+  const image = tokenImage(src);
+  const [failed, setFailed] = useState<string>();
   const initial = (label.trim()[0] ?? "?").toUpperCase();
-  if (!src || failed) {
+  if (!image || failed === image) {
     return (
       <span
         aria-hidden
@@ -20,14 +22,14 @@ export function TokenLogo({ src, label, size = 24 }: { src: string | null; label
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
-      src={src}
+      src={image}
       alt=""
       width={size}
       height={size}
       loading="lazy"
       decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => setFailed(image)}
       className="shrink-0 rounded-full bg-overlay object-cover"
       style={{ width: size, height: size }}
     />
