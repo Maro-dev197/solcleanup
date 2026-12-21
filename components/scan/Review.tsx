@@ -11,7 +11,7 @@ import { solscanTx } from "@/lib/config";
 import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
 import type { Job } from "@/lib/discover/review";
-import { prepareReview, reviewChange, type ReviewStep } from "@/lib/discover/prepareReview";
+import { prepareReview, reviewChange, type PreparedReview } from "@/lib/discover/prepareReview";
 import { BatchSigningError, claimMethods, WalletBlockedError, WalletSubmissionUnknownError } from "@/lib/walletBatch";
 import { approveSelection, requireCheck, ReviewError } from "@/lib/discover/transaction";
 import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
@@ -28,7 +28,8 @@ export function Review({ jobs, target, finish, onComplete }: {
   const { publicKey } = adapter;
   const { beginFeeReview, feeReview, extraFee } = useNetworkFeeReview(publicKey?.toBase58());
   const { signTransaction, signAllTransactions, sendCreator } = claimMethods(adapter.wallet?.adapter, adapter);
-  const [steps, setSteps] = useState<ReviewStep[]>([]);
+  const [review, setReview] = useState<PreparedReview | null>(null);
+  const { steps, skipped } = review ?? { steps: [], skipped: [] };
   const grouped = !!signAllTransactions && steps.length > 1;
   const directCreator = !!sendCreator && steps.length === 1 && !!steps[0]?.preview.action.pumpCreator;
   const estimatedFees = steps.reduce((sum, step) => sum + step.preview.fee, 0);
@@ -43,8 +44,9 @@ export function Review({ jobs, target, finish, onComplete }: {
   const lock = useRef(false);
   const matches = publicKey?.toBase58() === target;
   const changed = useRef(false);
-  const count = jobs.reduce((sum, job) => sum + (job.accounts?.length ?? 1) + Number(!!job.includesCashback), 0);
-  const burns = jobs.some((job) => job.accounts?.some((a) => a.burn));
+  const included = review ? steps.flatMap(step => step.jobs) : jobs;
+  const count = included.reduce((sum, job) => sum + (job.accounts?.length ?? 1) + Number(!!job.includesCashback), 0);
+  const burns = included.some((job) => job.accounts?.some((a) => a.burn));
   useEffect(() => {
     active.current = matches;
     if (!matches) changed.current = true;
@@ -59,8 +61,9 @@ export function Review({ jobs, target, finish, onComplete }: {
         const needsSigning = "This selection needs a wallet that supports signing Solana v0 transactions.";
         requireCheck(signTransaction || signAllTransactions || sendCreator, needsSigning);
         const result = await prepareReview(connection, publicKey, jobs, () => !ignore, (n) => { if (!ignore) setPrepared(n); });
-        requireCheck(signTransaction || signAllTransactions || (result.length === 1 && result[0]?.preview.action.pumpCreator), needsSigning);
-        if (!ignore) setSteps(result);
+        requireCheck(!result.steps.length || signTransaction || signAllTransactions ||
+          (result.steps.length === 1 && result.steps[0]?.preview.action.pumpCreator), needsSigning);
+        if (!ignore) setReview(result);
       } catch (e) {
         if (!ignore) setError(e instanceof ReviewError ? e.message : "Couldn’t verify the full selection. Try again or rescan.");
       }
@@ -70,7 +73,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   }, [jobs, publicKey, matches, connection, retry, signTransaction, signAllTransactions, sendCreator]);
 
   function refresh() {
-    setSteps([]);
+    setReview(null);
     setPrepared(0);
     setError("");
     setRetry((n) => n + 1);
@@ -117,7 +120,7 @@ export function Review({ jobs, target, finish, onComplete }: {
 
   const submitted = confirmed.length > 0 || !!sent;
   const wrongWallet = !matches || changed.current;
-  const pending = !wrongWallet && !error && !steps.length;
+  const pending = !wrongWallet && !error && !review;
   useEffect(() => {
     if (!pending) return;
     const cancel = (e: KeyboardEvent) => {
@@ -150,7 +153,7 @@ export function Review({ jobs, target, finish, onComplete }: {
     );
   }
   if (phase && !wrongWallet) {
-    const accounts = jobs.reduce((sum, job) => sum + (job.accounts?.length ?? 0), 0);
+    const accounts = included.reduce((sum, job) => sum + (job.accounts?.length ?? Number(!!job.swap)), 0);
     const change = Number(reviewChange(steps)) - extraFee;
     const tokens = steps.some(({ preview }) => preview.action.credits?.length);
     const swaps = steps.some(({ preview }) => preview.action.expires);
@@ -170,6 +173,28 @@ export function Review({ jobs, target, finish, onComplete }: {
       </Modal>
     );
   }
+  const excluded = skipped.length > 0 && (
+    <div role="status" className="mb-3 rounded-xl border border-line bg-overlay px-3 py-2 text-left text-12 text-mid">
+      <p className="font-medium text-hi">{plural(skipped.length, "swap")} skipped · Tokens stay in your wallet</p>
+      <ul className="mt-1 max-h-20 overflow-y-auto overscroll-contain">
+        {skipped.map(({ account, reason }) => (
+          <li key={account.address} className="break-words">
+            <strong>{account.symbol || shortAddress(account.mint)}</strong> ({shortAddress(account.address)}) · {reason}
+          </li>
+        ))}
+      </ul>
+      {steps.length > 0 && <button type="button" className="mt-1 text-accent-ink hover:underline" onClick={refresh}>
+        Retry all quotes
+      </button>}
+    </div>
+  );
+  if (!wrongWallet && !error && !steps.length) {
+    return <Modal open title="No swaps available" description="Nothing was sent." onClose={() => finish(false)}
+      actions={<>
+        <Button variant="ghost" onClick={() => finish(false)}>Back to selection</Button>
+        <Button onClick={refresh}>Retry quotes</Button>
+      </>}>{excluded}</Modal>;
+  }
   const title = wrongWallet ? "Wallet changed" : error ? "Action paused" :
     count > 1 ? "Review " + plural(count, "selected item") : steps[0]?.preview.action.title ?? jobs[0]?.label;
   const status = submitted ? confirmed.length + " of " + steps.length + " confirmed" :
@@ -177,9 +202,10 @@ export function Review({ jobs, target, finish, onComplete }: {
   if (burns && steps.length && !wrongWallet && !phase && !submitted && !error) {
     return (
       <Modal open bare title="Burn tokens and claim" onClose={() => finish(false)}>
-        <BurnConfirm accounts={jobs.flatMap((job) => job.accounts ?? [])}
+        <BurnConfirm accounts={included.flatMap((job) => job.accounts ?? [])}
           onCancel={() => finish(false)} onConfirm={() => void sign(true)}
           summary={<>
+            {excluded}
             <SelectionPreview grouped={grouped} steps={steps} compact />
             <NetworkFeeLimit estimate={estimatedFees} />
           </>} />
@@ -199,6 +225,7 @@ export function Review({ jobs, target, finish, onComplete }: {
       {wrongWallet ? <p className="text-14 text-warn">Close this review and reconnect the scanned wallet.</p>
         : error ? <p role="alert" className="text-14 text-warn">{error} {submitted && "Check the transactions below and rescan for remaining items."}</p>
         : <>
+          {excluded}
           <SelectionPreview grouped={grouped} steps={steps} />
           {directCreator ? <p className="mt-2 text-12 text-mid">
             Check the final network fee in Solflare. Approving sends this claim immediately.
