@@ -1,5 +1,5 @@
 import {
-  type Connection, Keypair, PublicKey, ComputeBudgetProgram, SystemProgram, TransactionInstruction,
+  type Connection, Keypair, PublicKey, ComputeBudgetProgram, SystemProgram, TransactionInstruction, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountInstruction, createCloseAccountInstruction, createTransferCheckedInstruction,
@@ -10,6 +10,8 @@ import { FEE_WALLET, FEE_PERCENT_LABEL, SWAP_BPS, SWAP_PERCENT_LABEL, WSOL_MINT 
 import { feeFor, type ScannedAccount } from "../scan";
 import { eligible, swapFeeFor } from "../cleanup";
 import { shortAddress } from "../format";
+import { reviewBudget, sizeIssue } from "../walletBudget";
+import type { Job } from "./review";
 import { u64, units } from "./balances";
 import { type Action, requireCheck, ReviewError, sol } from "./transaction";
 
@@ -28,6 +30,46 @@ type Route = {
   swapInstruction: { programId: string; data: string; accounts: { pubkey: string; isSigner: boolean; isWritable: boolean }[] };
   addressesByLookupTableAddress: Record<string, string[]>;
 };
+
+// Only quote availability failures can leave an individual swap out of review.
+// Account changes, invalid instructions and failed simulations still stop the review.
+export class SwapUnavailable extends ReviewError {}
+
+async function requestRoute(params: URLSearchParams): Promise<Route> {
+  const signal = AbortSignal.timeout(12_000);
+  for (;;) {
+    let response: Response;
+    try {
+      response = await fetch("https://api.jup.ag/swap/v2/build?" + params, { cache: "no-store", signal });
+    } catch {
+      throw new SwapUnavailable(signal.aborted ? "Jupiter timed out." : "Couldn’t reach Jupiter.");
+    }
+    if (response.ok) return response.json();
+    if (response.status === 429) throw new SwapUnavailable("Jupiter is busy. Try again in a moment.");
+    if (response.status >= 500) throw new SwapUnavailable("Jupiter is temporarily unavailable.");
+    const body = await response.json().catch(() => null);
+    const reason = [body?.error, body?.errorCode, body?.message].filter(s => typeof s === "string").join(" ");
+    if (/not[ _]tradable/i.test(reason)) throw new SwapUnavailable("Jupiter doesn’t support this token right now.");
+    if (/no[ _]routes?[ _]found|could[ _]not[ _]find[ _]any[ _]route/i.test(reason)) {
+      // The build endpoint sizes its own setup instructions. We replace them,
+      // so try once without its compact-route filters and measure our actual tx.
+      if (params.has("maxBytes")) {
+        params.delete("maxBytes");
+        params.delete("maxAccounts");
+        continue;
+      }
+      throw new SwapUnavailable("Jupiter found no route for this balance.");
+    }
+    throw new SwapUnavailable(`Jupiter rejected the quote request (HTTP ${response.status}).`);
+  }
+}
+
+export function swapJobs(connection: Connection, owner: PublicKey, rows: ScannedAccount[], price: number | null): Job[] {
+  return rows.map((swap) => ({
+    label: swap.symbol || shortAddress(swap.mint), swap,
+    build: () => sweep(connection, owner, swap, price),
+  }));
+}
 
 // Accept only exact-input RouteV2. Do not execute Jupiter's setup, cleanup, tip or other instructions.
 // Jupiter receives a fresh isolated authority. It never gets the wallet signer or its source account.
@@ -90,9 +132,7 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
     ...(!nativeFee ? { platformFeeBps: String(SWAP_BPS), feeAccount: feeAta.toBase58() } : {}),
   });
   const expires = Date.now() + 90_000;
-  const response = await fetch("https://api.jup.ag/swap/v2/build?" + params, { cache: "no-store", signal: AbortSignal.timeout(12000) });
-  if (!response.ok) throw new ReviewError(response.status === 429 ? "Jupiter is busy. Try again in a moment." : "No Jupiter route available for this balance.");
-  const route: Route = await response.json();
+  const route = await requestRoute(params);
   const { swap, source, output, minimum, out } = validateRoute(route, a, owner, trader, nativeFee);
   if (solPrice && a.valueUsd) requireCheck(Number(minimum) / 1e9 * solPrice >= a.valueUsd * 0.9,
     "This quote is too far below the scanned value.");
@@ -120,9 +160,15 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
     close(source, trader, program), close(output, trader), close(account, owner, program),
     SystemProgram.transfer({ fromPubkey: owner, toPubkey: feeWallet, lamports: BigInt(rentFee) + swapFee }),
   ];
+  const closeCount = 3;
+  const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: PublicKey.default.toBase58(),
+    instructions: reviewBudget(instructions) }).compileToV0Message(tables);
+  if (sizeIssue(new VersionedTransaction(msg), closeCount)) {
+    throw new SwapUnavailable("This route is too large for wallet checks.");
+  }
   return {
     title: "Swap " + (a.symbol || shortAddress(a.mint)) + " for SOL", swapRentLamports, signer, tables, instructions, minimumGain, expires,
-    closeCount: 3,
+    closeCount,
     recheck: async () => { requireCheck((await read()).nativeFee === nativeFee); },
     details: [
       ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],
