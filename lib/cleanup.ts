@@ -1,3 +1,5 @@
+import { NATIVE_MINT_2022 } from "@solana/spl-token";
+import { LST_MINTS, LP_NAME_PATTERNS } from "./protected";
 import type { ScannedAccount } from "./scan";
 import { FEE_BPS, GROUP_SWAP_MIN_USD, SWAP_BPS, SWAP_MIN_USD, WSOL_MINT } from "./config";
 
@@ -19,15 +21,21 @@ export function estimatedSwapProceeds(swaps: ScannedAccount[], solUsd?: number |
   return Number.isSafeInteger(Number(total)) ? Number(total) : null;
 }
 
+const wrapped = new Set([WSOL_MINT, NATIVE_MINT_2022.toBase58()]);
+function reserved(a: ScannedAccount) {
+  return (a.kind === "token" || a.kind === "nft") && a.amountRaw !== "0" && (wrapped.has(a.mint) || !!LST_MINTS[a.mint] ||
+    LP_NAME_PATTERNS.some(re => re.test(a.symbol + " " + a.name)));
+}
+
 // The burn boundary is independent of route support. A missing quote must never
 // turn a valuable balance into a burn. NFT destruction has its own review.
 export function mustPreserve(a: ScannedAccount) {
-  return a.kind === "token" && a.amountRaw !== "0" && (a.valueUsd ?? 0) >= GROUP_SWAP_MIN_USD;
+  return reserved(a) || (a.kind === "token" && a.amountRaw !== "0" && (a.valueUsd ?? 0) >= GROUP_SWAP_MIN_USD);
 }
 
 export function eligible(a: ScannedAccount) {
-  return mustPreserve(a) && Number.isFinite(a.valueUsd) && a.closable && !a.frozen && !a.harvest &&
-    a.mint !== WSOL_MINT && a.decimals > 0 && a.swapCandidate === true &&
+  return a.kind === "token" && !reserved(a) && (a.valueUsd ?? 0) >= GROUP_SWAP_MIN_USD && Number.isFinite(a.valueUsd) && a.closable && !a.frozen && !a.harvest &&
+    a.decimals > 0 && a.swapCandidate === true &&
     /^\d+$/.test(a.amountRaw) && BigInt(a.amountRaw) > 0n;
 }
 
