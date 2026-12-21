@@ -32,10 +32,9 @@ export const LIMITS = {
   checkPage: { name: "check-page", max: 20, windowSec: 60 },
   checkImage: { name: "check-image", max: 40, windowSec: 60 },
   adminLogin: { name: "admin-login", max: 10, windowSec: 600 },
-  adminCheck: { name: "admin-check", max: 30, windowSec: 60 },
 } satisfies Record<string, Limit>;
 
-const SALT = process.env.RATE_LIMIT_SALT ?? process.env.SUPABASE_URL ?? "solcleanup";
+const SALT = process.env.RATE_LIMIT_SALT?.trim() || process.env.SUPABASE_URL || "solcleanup";
 const keyFor = (req: Request, limit: Limit) =>
   createHash("sha256").update(`${SALT}|${limit.name}|${clientIp(req)}`).digest("hex").slice(0, 40);
 
@@ -46,7 +45,7 @@ function memoryHit(key: string, limit: Limit): boolean {
   const cur = memory.get(key);
   if (!cur || now - cur.start > limit.windowSec * 1000) {
     memory.set(key, { start: now, hits: 1 });
-    if (memory.size > 10_000) memory.clear();
+    if (memory.size > 10_000) memory.delete(memory.keys().next().value!);
     return true;
   }
   cur.hits += 1;
@@ -60,7 +59,7 @@ export async function rateLimit(req: Request, limit: Limit): Promise<NextRespons
   const client = db();
   if (client) {
     const query = client.rpc("hit_rate_limit", { p_key: key, p_limit: limit.max, p_window_seconds: limit.windowSec });
-    if (limit === LIMITS.portfolio || limit === LIMITS.receipts) query.abortSignal(AbortSignal.timeout(1500));
+    query.abortSignal(AbortSignal.timeout(1500));
     const { data, error } = await query;
     allowed = error ? memoryHit(key, limit) : data === true;
   } else {
