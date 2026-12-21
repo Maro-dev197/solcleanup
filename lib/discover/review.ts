@@ -16,6 +16,7 @@ import { type Action, requireCheck, ReviewError, sol } from "./transaction";
 
 export interface Job {
   label: string;
+  swap?: ScannedAccount;
   accounts?: ScannedAccount[];
   nativeCashback?: boolean;
   includesCashback?: boolean;
