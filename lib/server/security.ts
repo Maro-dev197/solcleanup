@@ -17,7 +17,7 @@ export async function logSecurityEvent(req: Request, kind: EventKind, severity: 
   const now = Date.now();
   if ((recent.get(key) ?? 0) > now - DEDUPE_MS) return;
   recent.set(key, now);
-  if (recent.size > 5_000) recent.clear();
+  if (recent.size > 5_000) recent.delete(recent.keys().next().value!);
 
   const url = new URL(req.url);
   try {
@@ -28,7 +28,7 @@ export async function logSecurityEvent(req: Request, kind: EventKind, severity: 
         kind,
         severity,
         method: req.method,
-        path: `${url.pathname}${url.search}`,
+        path: url.pathname,
         detail,
         userAgent: req.headers.get("user-agent") ?? "",
         geo: geoFromHeaders(req.headers),
