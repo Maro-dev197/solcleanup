@@ -11,7 +11,7 @@ import { AlertTriangle, ChevronLeft, ChevronRight, Layers, ListChecks, RotateCw,
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useScan, type ScanState } from "@/hooks/useScan";
 import { eligible, estimatedSwapProceeds, splitCleanup, swapRule } from "@/lib/cleanup";
-import { sweep } from "@/lib/discover/sweep";
+import { swapJobs } from "@/lib/discover/sweep";
 import { rewardJobs, selectedJobs, type Job } from "@/lib/discover/review";
 import { refundable, rentResult, type Source } from "@/lib/discover";
 import { type Balance } from "@/lib/discover/balances";
@@ -19,7 +19,7 @@ import { balanceAmounts, netRewards, rewardTotals } from "@/lib/discover/totals"
 import { defaultSelection, protectDestinations, rewardRows, rewardUsd, rowKey, type TableRow, type RewardRow } from "@/lib/discover/selection";
 import { fetchPrices } from "@/lib/market";
 import { PUMP_AMM_PROGRAM_ID } from "@/lib/pump";
-import { ReviewError, sol } from "@/lib/discover/transaction";
+import { sol } from "@/lib/discover/transaction";
 import { Rewards, sourceInfo } from "@/components/scan/Rewards";
 import { Review } from "@/components/scan/Review";
 import type { Stranded } from "@/lib/excess";
@@ -286,27 +286,13 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const onSort = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "token" ? "asc" : "desc" }));
 
   const busy = !!demo?.busy || !!review || (close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error");
-  function swapJobs(rows: ScannedAccount[]): Job[] {
-    if (!result) return [];
-    const price = result.solPriceUsd;
-    return rows.map((a) => ({
-      label: a.symbol || shortAddress(a.mint),
-      build: async () => {
-        try {
-          return await sweep(connection, publicKey, a, price);
-        } catch (error) {
-          const reason = error instanceof ReviewError ? error.message : "Couldn’t get a verified quote.";
-          throw new ReviewError(`${a.symbol || shortAddress(a.mint)} · ${reason} Retry or deselect this balance.`);
-        }
-      },
-    }));
-  }
   function reviewSelected() {
     if (!result || busy || !hasSelection || insufficientSol || overLimit) return;
     if (demo) return demo.onSlide(closes, swaps, chosen);
     if (!canSign) return;
     if (!chosen.length && !swaps.length) return void close.prepare(closes);
-    const jobs = [...selectedJobs(connection, publicKey, result, chosen, closes, true), ...swapJobs(swaps)];
+    const jobs = [...selectedJobs(connection, publicKey, result, chosen, closes, true),
+      ...swapJobs(connection, publicKey, swaps, result.solPriceUsd)];
     setReview({ jobs });
   }
   function reviewRewards(source: Source, items: Balance[]) {
@@ -501,7 +487,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                 review={(rows) => {
                   if (busy || !rows.length) return;
                   if (demo) return demo.onSlide([], rows, []);
-                  if (canSign) setReview({ jobs: swapJobs(rows) });
+                  if (canSign) setReview({ jobs: swapJobs(connection, publicKey, rows, result.solPriceUsd) });
                 }} />
             </div>
           </section>
@@ -643,7 +629,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
               </div>
               <SlideToConfirm
                 className="w-full sm:w-[340px]"
-                label={demo && hasSelection ? `Slide to claim ${formatSol(estimatedSol)} SOL` : chosen.length ? "Slide to review selection" : swapCount ? `Slide to review ${plural(swapCount, "swap")}` : selection.closable === 0 ? "Select accounts to claim" : `Slide to claim ${formatSol(estimatedSol)} SOL`}
+                label={demo && hasSelection ? `Slide to claim ${formatSol(estimatedSol)} SOL` : chosen.length || (swapCount && closes.length) ? "Slide to review selection" : swapCount ? `Slide to review ${plural(swapCount, "swap")}` : selection.closable === 0 ? "Select accounts to claim" : `Slide to claim ${formatSol(estimatedSol)} SOL`}
                 disabled={(!demo && !canSign) || !hasSelection || busy || insufficientSol || overLimit}
                 resetKey={`${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
                 onConfirm={reviewSelected}
