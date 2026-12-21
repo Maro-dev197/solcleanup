@@ -7,6 +7,7 @@
  * and contains a transfer to the service fee wallet and one to the
  * referrer's wallet. The claimer's wallet is not stored.
  */
+import { delay } from "@/lib/abort";
 import { NextResponse } from "next/server";
 import type { ParsedInstruction, PartiallyDecodedInstruction } from "@solana/web3.js";
 import { db } from "@/lib/server/db";
@@ -23,7 +24,7 @@ import { FEE_WALLET, REFERRAL_CODE_RE, REFERRAL_SHARE_MAX_BPS } from "@/lib/conf
 const MAX_SHARE_BPS = REFERRAL_SHARE_MAX_BPS;
 
 const SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,100}$/;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const MAX_ATTEMPTS = 3;
 
 type Ix = ParsedInstruction | PartiallyDecodedInstruction;
 function transfers(ixs: Ix[]): { to: string; lamports: number }[] {
@@ -51,15 +52,16 @@ export async function POST(req: Request) {
   const referrerWallet: string = ref.data.wallet;
 
   // The transaction may take a moment to be visible to this RPC.
-  const connection = historyConnection();
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(6000)]);
+  const connection = historyConnection(true, signal);
   let tx = null;
-  for (let i = 0; i < 5 && !tx; i++) {
+  for (let i = 0; i < MAX_ATTEMPTS && !tx; i++) {
     try {
+      if (i) await delay(750, signal);
       tx = await connection.getParsedTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
     } catch {
       return NextResponse.json({ error: "Couldn’t verify the transaction right now" }, { status: 502 });
     }
-    if (!tx) await sleep(1500);
   }
   if (!tx) return NextResponse.json({ error: "Transaction not found yet" }, { status: 404 });
   if (tx.meta?.err) return NextResponse.json({ error: "Transaction failed on-chain" }, { status: 422 });
