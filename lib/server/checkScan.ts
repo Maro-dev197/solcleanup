@@ -26,39 +26,23 @@ export type CheckOutcome = ({ ok: true } & Summary) | { ok: false; reason: "limi
 
 export const CHECK_REVALIDATE_SECONDS = 300;
 
-class Timeout extends Error {}
 class Limited extends Error {}
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => reject(new Timeout("Scan took too long")), ms);
-    p.then(
-      (v) => {
-        clearTimeout(t);
-        resolve(v);
-      },
-      (e: unknown) => {
-        clearTimeout(t);
-        reject(e);
-      },
-    );
-  });
-}
-
-/** A Request carrying the caller's IP, for the shared rate limiter. */
+// Pass the original host headers to the same trusted parser used in middleware.
 async function callerRequest(): Promise<Request> {
-  const h = await headers();
-  const ip =
-    h.get("x-nf-client-connection-ip") ?? h.get("x-forwarded-for")?.split(",")[0]?.trim() ?? h.get("x-real-ip") ?? "unknown";
-  return new Request("https://check.internal/", { headers: { "x-forwarded-for": ip } });
+  return new Request("https://check.internal/", { headers: await headers() });
 }
 
 const publicMainnet = "https://api.mainnet-beta.solana.com";
 
-async function readCheck(owner: PublicKey, deadline: number): Promise<Summary | { skip: "account" }> {
+async function readCheck(owner: PublicKey, deadline: number, signal: AbortSignal): Promise<Summary | { skip: "account" }> {
   const address = owner.toBase58();
   const rpc = serverRpcUrl();
-  const primary = new Connection(rpc, "confirmed");
+  const connect = (url: string) => new Connection(url, {
+    commitment: "confirmed", disableRetryOnRateLimit: true,
+    fetch: (input, init) => fetch(input, { ...init, signal, cache: "no-store" }),
+  });
+  const primary = connect(rpc);
   const probe = (connection: Connection) => connection.getAccountInfo(owner, { dataSlice: { offset: 0, length: 0 } });
   let connection = primary;
   const info = await probe(primary).catch((error: unknown) => {
@@ -66,7 +50,7 @@ async function readCheck(owner: PublicKey, deadline: number): Promise<Summary | 
     // Only inspect the shared address on public mainnet. Never run a wallet
     // scan there on behalf of a failed private endpoint or retry rate limits.
     if (rpc === publicMainnet || !(error instanceof Error) || !/\b(401|403)\b/.test(error.message)) throw error;
-    connection = new Connection(publicMainnet, { commitment: "confirmed", disableRetryOnRateLimit: true });
+    connection = connect(publicMainnet);
     return probe(connection);
   });
   if (info && [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].includes(info.owner.toBase58())) {
@@ -74,11 +58,11 @@ async function readCheck(owner: PublicKey, deadline: number): Promise<Summary | 
     if (item?.kind !== "Mint") return { skip: "account" };
     // Allow an optional ticker lookup only if there's time left to render.
     const budget = Math.min(650, deadline - Date.now() - 150);
-    const meta = mintSymbol(address) || budget <= 0 ? undefined : (await fetchTokenMeta([address], budget)).get(address);
+    const meta = mintSymbol(address) || budget <= 0 ? undefined : (await fetchTokenMeta([address], budget, signal)).get(address);
     return { kind: "mint", mint: summarizeMint(item, meta?.verified ? meta.symbol : undefined) };
   }
   if (connection !== primary) throw new Error("Wallet scan unavailable");
-  return { kind: "wallet", summary: summarize(await scanWallet(connection, owner, undefined, "scan")) };
+  return { kind: "wallet", summary: summarize(await scanWallet(connection, owner, undefined, "scan", false, signal)) };
 }
 
 async function checkAddress(address: string, limit: Limit, budgetMs: number): Promise<CheckOutcome> {
@@ -92,22 +76,29 @@ async function checkAddress(address: string, limit: Limit, budgetMs: number): Pr
   const cached = unstable_cache(
     async (): Promise<Summary | { skip: "timeout" | "account" }> => {
       if (await rateLimit(req, limit)) throw new Limited();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), budgetMs);
       try {
-        return await withTimeout(readCheck(owner, Date.now() + budgetMs), budgetMs);
+        const result = await readCheck(owner, Date.now() + budgetMs, controller.signal);
+        controller.signal.throwIfAborted();
+        return result;
       } catch (e) {
         // Remember that this wallet is too large to scan here; the browser scans it instead.
-        if (e instanceof Timeout) return { skip: "timeout" };
+        if (controller.signal.aborted) return { skip: "timeout" };
         throw e;
+      } finally {
+        clearTimeout(timer);
+        controller.abort();
       }
     },
-    ["check-summary-v4", owner.toBase58()],
+    ["check-summary-v5", owner.toBase58()],
     { revalidate: CHECK_REVALIDATE_SECONDS },
   );
   try {
     const r = await cached();
     return "skip" in r ? { ok: false, reason: r.skip } : { ok: true, ...r };
   } catch (e) {
-    return { ok: false, reason: e instanceof Limited ? "limited" : e instanceof Timeout ? "timeout" : "error" };
+    return { ok: false, reason: e instanceof Limited ? "limited" : "error" };
   }
 }
 
