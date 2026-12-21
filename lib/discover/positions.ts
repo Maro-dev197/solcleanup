@@ -28,9 +28,11 @@ export async function positions(connection: Connection, owner: PublicKey, source
     if (!info) return [];
     try {
       const data = checkedData(info, program, ray ? "466f967ee60f1975" : "aabc8fe47a40f7d0", ray ? 81 : 72);
+      if (!keyAt(data, ray ? 9 : 40).equals(key.mint)) throw new Error("Position mint mismatch");
       return [{ ...key, data, pool: keyAt(data, ray ? 41 : 8) }];
     } catch { result.incomplete = true; return []; }
   });
+  if (active.length) result.positionMints = active.map(p => p.mint.toBase58());
   const pools = await accounts(connection, active.map((p) => p.pool.toBase58()));
   for (const { mint, proof, address, data, pool } of active) {
     try {
