@@ -664,7 +664,7 @@ test("Solflare creator SOL uses one guarded wallet send and verifies the actual 
       return { value: { err: guarded && mode === "simulation" ? "failed" : null, accounts: [{ lamports: 1683490 }] } };
     }) as unknown as Connection["simulateTransaction"];
     const items = (await creatorBalances(rpc, owner)).pumpCreator.items;
-    const [step] = await prepareReview(rpc, owner, rewardJobs(rpc, owner, "pumpCreator", items));
+    const { steps: [step] } = await prepareReview(rpc, owner, rewardJobs(rpc, owner, "pumpCreator", items));
     f.previews[0] = step!.preview;
     stale = mode === "stale";
     let landed: VersionedTransaction | undefined;
