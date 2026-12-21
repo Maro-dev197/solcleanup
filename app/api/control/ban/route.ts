@@ -1,7 +1,6 @@
 import { adminJson, requireAdmin } from "@/lib/server/adminAuth";
-import { IP_RE } from "@/lib/server/adminData";
 import { db } from "@/lib/server/db";
-import { clientIp } from "@/lib/security/detect";
+import { canonicalIp, clientIp } from "@/lib/security/detect";
 
 export const dynamic = "force-dynamic";
 
@@ -12,8 +11,8 @@ export async function POST(req: Request) {
   const client = db();
   if (!client) return adminJson({ error: "Database not configured" }, 503);
   const body = (await req.json().catch(() => null)) as { action?: unknown; ip?: unknown; reason?: unknown; hours?: unknown } | null;
-  const ip = typeof body?.ip === "string" ? body.ip.trim() : "";
-  if (!IP_RE.test(ip)) return adminJson({ error: "That isn't an IP address" }, 400);
+  const ip = typeof body?.ip === "string" ? canonicalIp(body.ip) : null;
+  if (!ip) return adminJson({ error: "That isn't an IP address" }, 400);
 
   if (body?.action === "unban") {
     const { error } = await client.from("banned_ips").delete().eq("ip", ip);
