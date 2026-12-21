@@ -81,7 +81,7 @@ export function inspectRequest(pathname: string, search: string, userAgent: stri
 }
 
 export function trustedPlatform() {
-  return process.env.TRUSTED_PROXY_PLATFORM?.trim() ||
+  return process.env.TRUSTED_PROXY_PLATFORM?.trim().toLowerCase() ||
     (process.env.VERCEL === "1" ? "vercel" : process.env.NETLIFY === "true" ? "netlify" : "");
 }
 
@@ -103,8 +103,18 @@ export function canonicalIp(value?: string | null): string | null {
 
 export function clientIp(headers: Headers): string {
   const host = trustedPlatform();
+  if (host === "netlify") {
+    // Next 15 does not copy the adapter's request.ip onto NextRequest.
+    // Netlify exposes the connection IP on the invocation context at the
+    // edge, and via a platform header in its serverless functions.
+    const runtime = globalThis as typeof globalThis & {
+      Netlify?: { context?: { ip?: string } | null };
+    };
+    return canonicalIp(runtime.Netlify?.context?.ip)
+      ?? canonicalIp(headers.get("x-nf-client-connection-ip"))
+      ?? "unknown";
+  }
   const raw = host === "vercel" ? headers.get("x-vercel-forwarded-for") ?? headers.get("x-real-ip")
-    : host === "netlify" ? headers.get("x-nf-client-connection-ip")
     : host === "cloudflare" ? headers.get("cf-connecting-ip")
     : host === "forwarded" ? headers.get("x-forwarded-for")?.split(",").at(-1)
     : null;
