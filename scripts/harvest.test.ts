@@ -239,6 +239,7 @@ test("DAMM v2 separates fees and incentives and ignores foreign positions", asyn
   add(proof, token(mint, wallet, 1n));
   const nft = { mint: mint.toBase58(), address: proof.toBase58(), decimals: 0, amountRaw: "1", kind: "token" } as ScannedAccount;
   const found = await positions(connection, wallet, "damm", [nft]);
+  assert.deepEqual(found.positionMints, [mint.toBase58()]);
   const [fees, rewards] = await Promise.all(found.plans.map((p) => p.build()));
   assert.equal(fees?.instructions.at(-1)?.data.toString("hex"), "b4269a118521a2d3");
   assert.equal(rewards?.instructions.at(-1)?.data.toString("hex"), "955fb5f25e5a9ea20000");
