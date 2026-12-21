@@ -1,19 +1,12 @@
 "use client";
 
-/**
- * Hidden admin entry (/control-room, reached from the nav's Admin tab, which
- * only an admin wallet sees).
- *   - Signed-in admin (valid session cookie) → the dashboard.
- *   - Connected wallet is an admin → sign a free message to open it.
- *   - Anyone else → the site's normal 404 page, nothing to suggest a panel exists.
- */
+/** Connected wallets can request a challenge. Only authenticated admins see the dashboard. */
 import { useWallet } from "@solana/wallet-adapter-react";
 import { motion } from "framer-motion";
 import { KeyRound, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { NotFoundView } from "@/components/site/NotFoundView";
-import { useIsAdmin } from "@/lib/useIsAdmin";
 import { AdminDashboard } from "./AdminDashboard";
 import { short } from "./parts";
 
@@ -28,7 +21,6 @@ function toBase64(bytes: Uint8Array): string {
 export function AdminApp() {
   const [session, setSession] = useState<Session>({ status: "loading" });
   const { publicKey, signMessage, connecting } = useWallet();
-  const isAdmin = useIsAdmin();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Give wallet auto-connect a moment before deciding this visitor is a stranger.
@@ -60,6 +52,7 @@ export function AdminApp() {
       const body = (await res.json().catch(() => ({}))) as { wallet?: string; error?: string };
       if (!res.ok || !body.wallet) throw new Error(body.error ?? "Sign-in failed");
       setSession({ status: "signedIn", wallet: body.wallet });
+      window.dispatchEvent(new Event("sc-admin-session"));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(/reject|denied|cancel/i.test(msg) ? "You cancelled the signature." : msg);
@@ -70,14 +63,14 @@ export function AdminApp() {
   if (session.status === "signedIn") {
     return (
       <main id="main" className="min-h-dvh pb-32 pt-28">
-        <AdminDashboard wallet={session.wallet} onSignedOut={() => setSession({ status: "none" })} />
+        <AdminDashboard wallet={session.wallet} onSignedOut={() => { setSession({ status: "none" }); window.dispatchEvent(new Event("sc-admin-session")); }} />
       </main>
     );
   }
 
-  const waiting = session.status === "loading" || connecting || (!settled && !publicKey) || (publicKey && !isAdmin && !settled);
+  const waiting = session.status === "loading" || connecting || (!settled && !publicKey);
   if (waiting) return <main id="main" className="min-h-dvh" />;
-  if (!publicKey || !isAdmin) return <NotFoundView />;
+  if (!publicKey) return <NotFoundView />;
 
   return (
     <main id="main" className="flex min-h-dvh items-center px-4 pb-32 pt-28">
