@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { NextRequest, type NextFetchEvent } from "next/server";
+import { middleware } from "../middleware";
 import { PublicKey } from "@solana/web3.js";
 import { AccountLayout, NATIVE_MINT_2022 } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519";
@@ -86,6 +88,42 @@ test("edge writes deduplicate and bans survive a transient failure", async t => 
   now++;
   assert.equal(await isBanned(ip), false);
   assert.equal(reads, 3);
+});
+
+test("Netlify edge requests use the real client context and keep public pages available", async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "Netlify");
+  const platform = process.env.TRUSTED_PROXY_PLATFORM;
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, "Netlify", prior);
+    else Reflect.deleteProperty(globalThis, "Netlify");
+    if (platform === undefined) delete process.env.TRUSTED_PROXY_PLATFORM;
+    else process.env.TRUSTED_PROXY_PLATFORM = platform;
+  });
+  process.env.TRUSTED_PROXY_PLATFORM = "Netlify";
+  const runtime: { context: { ip: string } | null } = { context: null };
+  Object.defineProperty(globalThis, "Netlify", { configurable: true, value: runtime });
+  const event = { waitUntil() {} } as unknown as NextFetchEvent;
+  const request = (path: string, method = "GET", headers = new Headers()) =>
+    middleware(new NextRequest("https://example.org" + path, { method, headers }), event);
+  const later = Date.now() + 300_000;
+  t.mock.method(Date, "now", () => later);
+  t.mock.method(globalThis, "fetch", async () => Response.json(["192.0.2.22"]));
+  const forwarded = new Headers({ "x-forwarded-for": "192.0.2.1", "x-real-ip": "192.0.2.2" });
+  assert.equal(clientIp(forwarded), "unknown");
+  for (const path of ["/", "/app", "/check", "/portfolio", "/rewards", "/api/portfolio"]) {
+    assert.equal((await request(path)).headers.get("x-middleware-next"), "1");
+  }
+  assert.equal((await request("/api/control/challenge")).status, 403);
+  assert.equal((await request("/control-room")).status, 403);
+  assert.equal((await request("/api/claims", "POST")).status, 403);
+  assert.equal((await request("/?q=union+select")).status, 403);
+  runtime.context = { ip: "::ffff:192.0.2.22" };
+  forwarded.set("x-nf-client-connection-ip", "192.0.2.3");
+  assert.equal((await request("/", "GET", forwarded)).status, 403);
+  runtime.context = { ip: "2001:0db8::1" };
+  assert.equal(clientIp(forwarded), "2001:db8::1");
+  assert.equal((await request("/api/claims", "POST")).headers.get("x-middleware-next"), "1");
+  assert.equal((await request("/api/control/challenge")).headers.get("x-middleware-next"), "1");
 });
 
 test("admin sign-in requires canonical encoding and successful atomic nonce consumption", async t => {
