@@ -44,7 +44,16 @@ export async function middleware(req: NextRequest, event: NextFetchEvent) {
   const { pathname, search } = req.nextUrl;
   const userAgent = req.headers.get("user-agent") ?? "";
 
-  if (ip === "unknown" ? !!trustedPlatform() : await isBanned(ip)) return forbidden();
+  if (ip !== "unknown") {
+    if (await isBanned(ip)) return forbidden();
+  } else {
+    // A missing Netlify edge context must not take down the public site.
+    // Server routes independently resolve the function IP for rate limits,
+    // sharing the "unknown" bucket if it is unavailable there too.
+    const platform = trustedPlatform();
+    const admin = /^\/(?:api\/)?control(?:\/|$)/.test(pathname);
+    if (platform && (platform !== "netlify" || admin)) return forbidden();
+  }
 
   const threat = inspectRequest(pathname, search, userAgent);
   if (threat) {
