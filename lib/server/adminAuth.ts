@@ -15,6 +15,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { PublicKey } from "@solana/web3.js";
 import { ed25519 } from "@noble/curves/ed25519";
+import { db } from "./db";
 import { SITE_URL } from "@/lib/site";
 
 export const ADMIN_COOKIE = "sc_admin";
@@ -72,36 +73,38 @@ export function createChallenge(req: Request): { message: string; token: string 
   return { message, token: hmac(`challenge|${message}`) };
 }
 
-/** Signatures already used, so one can't be replayed on this instance. */
-const used = new Map<string, number>();
-
 export type LoginResult = { ok: true; wallet: string } | { ok: false; reason: string };
 
-export function verifyLogin(req: Request, body: unknown): LoginResult {
+export async function verifyLogin(req: Request, body: unknown): Promise<LoginResult> {
   if (!adminEnabled()) return { ok: false, reason: "Admin is not set up on this server" };
   const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
   const { wallet, message, token, signature } = b;
   if (typeof wallet !== "string" || typeof message !== "string" || typeof token !== "string" || typeof signature !== "string") {
     return { ok: false, reason: "Missing fields" };
   }
-  if (message.length > 600 || !safeEqual(token, hmac(`challenge|${message}`))) return { ok: false, reason: "Unknown or edited sign-in message" };
+  if (signature.length !== 88 || wallet.length > 44 || token.length !== 43 || message.length > 600 ||
+      !safeEqual(token, hmac(`challenge|${message}`))) {
+    return { ok: false, reason: "Unknown or edited sign-in message" };
+  }
   const issued = /^Issued: (.+)$/m.exec(message)?.[1];
   const age = issued ? Date.now() - Date.parse(issued) : NaN;
   if (!Number.isFinite(age) || age < -60_000 || age > CHALLENGE_MAX_AGE_MS) return { ok: false, reason: "Sign-in message expired, try again" };
   if (/^Domain: (.+)$/m.exec(message)?.[1] !== expectedHost(req)) return { ok: false, reason: "Signed for another website" };
-  if (!adminWallets().has(wallet)) return { ok: false, reason: `Wallet ${wallet.slice(0, 4)}…${wallet.slice(-4)} is not an admin` };
   let valid = false;
   try {
     const sig = Buffer.from(signature, "base64");
-    valid = sig.length === 64 && ed25519.verify(sig, new TextEncoder().encode(message), new PublicKey(wallet).toBytes());
+    valid = sig.length === 64 && sig.toString("base64") === signature && ed25519.verify(sig, new TextEncoder().encode(message), new PublicKey(wallet).toBytes());
   } catch {
     valid = false;
   }
-  if (!valid) return { ok: false, reason: "Signature doesn't match this wallet" };
-  const now = Date.now();
-  for (const [k, t] of used) if (t < now - CHALLENGE_MAX_AGE_MS) used.delete(k);
-  if (used.has(signature)) return { ok: false, reason: "This signature was already used" };
-  used.set(signature, now);
+  const nonce = /^Nonce: ([0-9a-f]{32})$/m.exec(message)?.[1];
+  if (!valid || !nonce || !adminWallets().has(wallet)) return { ok: false, reason: "Invalid sign-in" };
+  try {
+    const result = await db()?.rpc("consume_admin_nonce", { p_nonce: nonce }).abortSignal(AbortSignal.timeout(3000));
+    if (result?.error || result?.data !== true) return { ok: false, reason: "Challenge unavailable or already used" };
+  } catch {
+    return { ok: false, reason: "Challenge unavailable" };
+  }
   return { ok: true, wallet };
 }
 
