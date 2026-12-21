@@ -164,7 +164,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const chosen = useMemo(() => claims.filter((r) => selected.has(r.id)), [claims, selected]);
   const chosenItems = netRewards(chosen.flatMap((r) => r.items));
   const chosenAmounts = balanceAmounts(chosenItems);
-  const accounts = useMemo(() => protectDestinations(publicKey, scanned, chosen), [publicKey, scanned, chosen]);
+  const accounts = useMemo(() => protectDestinations(publicKey, scanned, chosen, rewards), [publicKey, scanned, chosen, rewards]);
   // The standalone rent button must never claim an unselected reward.
   const rent = useMemo(() => rentResult(accounts.filter((a) => !a.pump?.cashbackLamports)), [accounts]);
   const pumpRent: Partial<Record<Source, string>> = {};
