@@ -54,11 +54,22 @@ export function defaultSelection(accounts: ScannedAccount[], rows: RewardRow[]) 
 
 // A payout can turn an empty account into a funded one. Don't promise its
 // rent or offer to burn/swap it as part of the same selection.
-export function protectDestinations(owner: PublicKey, accounts: ScannedAccount[], rows: RewardRow[]) {
+export function protectDestinations(owner: PublicKey, accounts: ScannedAccount[], rows: RewardRow[], results: Results = {}) {
   const mints = new Set(rows.flatMap((r) => r.items.map((i) => i.mint)));
+  // A position stays valuable even with zero pending fees or an unchecked reward.
+  const positions = new Set([
+    ...Object.values(results).flatMap(r => [...(r.positionMints ?? []), ...r.items.map(i => i.positionMint)]),
+    ...rows.flatMap(r => r.items.map(i => i.positionMint)),
+  ]);
+  const unverified = results.fees?.unavailable || results.raydium?.unavailable || results.damm?.unavailable;
   const programs = new Set<string | null>(rows.map((r) => r.source === "pump" ? PUMP_PROGRAM_ID :
     r.source === "swap" ? PUMP_AMM_PROGRAM_ID : null));
   return accounts.map((a): ScannedAccount => {
+    if ((a.kind === "token" || a.kind === "nft") && a.amountRaw !== "0" &&
+        (positions.has(a.mint) || (unverified && a.decimals === 0 && a.amountRaw === "1"))) {
+      return { ...a, status: "protected", closable: false, burn: false, swapCandidate: false,
+        reasons: [positions.has(a.mint) ? "DeFi position" : "Could not rule out a DeFi position"] };
+    }
     if (a.pump?.cashbackLamports) {
       return pairsWithCashback(a, rows)
         ? { ...a, symbol: "Pump.fun account rent", status: "empty", closable: true, reasons: [] }
