@@ -44,7 +44,7 @@ const PROBES: [RegExp, string][] = [
   [/\/\.DS_Store$/i, "looked for a folder listing"],
 ];
 
-const INJECTION = /(union(\s|\+|\/\*.*?\*\/)+(all(\s|\+)+)?select|information_schema|pg_sleep|sleep\s*\(\s*\d|benchmark\s*\(|waitfor\s+delay|'\s*or\s*'?\d'?\s*=\s*'?\d|"\s*or\s*"?\d"?\s*=|;\s*(drop|delete|insert|update)\s+|\bor\s+1\s*=\s*1\b|--\s*$|\/\*!?\d*|xp_cmdshell|load_file\s*\()/i;
+const INJECTION = /(\bunion[\s+]+(?:all[\s+]+)?select\b|information_schema|pg_sleep|sleep\s*\(\s*\d|benchmark\s*\(|waitfor\s+delay|'\s*or\s*'?\d'?\s*=\s*'?\d|"\s*or\s*"?\d"?\s*=|;\s*(drop|delete|insert|update)\s+|\bor\s+1\s*=\s*1\b|--\s*$|xp_cmdshell|load_file\s*\()/i;
 const XSS = /(<\s*script|javascript\s*:|on(error|load|mouseover|focus)\s*=|<\s*(svg|img|iframe|body)[^>]*on\w+\s*=|document\.cookie|alert\s*\()/i;
 const TRAVERSAL = /(\.\.[\\/]|\/etc\/(passwd|shadow|hosts)|c:\\|\\windows\\|\/proc\/self)/i;
 const SCANNERS = /(sqlmap|nikto|nmap|masscan|zgrab|nuclei|wpscan|acunetix|dirbuster|gobuster|ffuf|feroxbuster|whatweb|netsparker|openvas|burp|havij|hydra|zap\/)/i;
@@ -64,14 +64,15 @@ function decode(s: string): string {
 
 /** Look at a request's path, query and user agent. Null when nothing looks wrong. */
 export function inspectRequest(pathname: string, search: string, userAgent: string): Threat | null {
-  const path = decode(pathname);
-  const query = decode(search);
+  const path = decode(pathname.slice(0, 2048));
+  const query = decode(search.slice(0, 2048));
   const target = `${path}${query}`;
 
-  if (INJECTION.test(target)) return { kind: "injection", severity: 45, detail: "tried SQL injection in the URL", block: true };
+  // SQL comments were already blocked on their own. No nested parsing needed.
+  if (target.includes("/*") || INJECTION.test(target)) return { kind: "injection", severity: 45, detail: "tried SQL injection in the URL", block: true };
   if (XSS.test(target)) return { kind: "xss", severity: 40, detail: "tried to inject a script (XSS) in the URL", block: true };
   if (TRAVERSAL.test(target)) return { kind: "traversal", severity: 40, detail: "tried to read server files (path traversal)", block: true };
-  const scanner = SCANNERS.exec(userAgent);
+  const scanner = SCANNERS.exec(userAgent.slice(0, 512));
   if (scanner) return { kind: "scanner", severity: 40, detail: `uses the hacking tool "${scanner[1]}"`, block: true };
   for (const [re, detail] of PROBES) {
     if (re.test(path)) return { kind: "probe", severity: 15, detail, block: false };
@@ -79,15 +80,35 @@ export function inspectRequest(pathname: string, search: string, userAgent: stri
   return null;
 }
 
-/**
- * The caller's IP. Netlify sets x-nf-client-connection-ip itself (a client
- * can't fake it); the forwarded headers are only a fallback for local runs.
- */
+export function trustedPlatform() {
+  return process.env.TRUSTED_PROXY_PLATFORM?.trim() ||
+    (process.env.VERCEL === "1" ? "vercel" : process.env.NETLIFY === "true" ? "netlify" : "");
+}
+
+export function canonicalIp(value?: string | null): string | null {
+  const raw = value?.trim();
+  if (!raw || raw.length > 45) return null;
+  if (!raw.includes(":")) {
+    const parts = raw.split(".");
+    return parts.length === 4 && parts.every(p => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255) ? raw : null;
+  }
+  if (!/^[0-9a-f:.]+$/i.test(raw)) return null;
+  try {
+    const ip = new URL("http://[" + raw + "]/").hostname.slice(1, -1);
+    const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(ip);
+    if (!mapped) return ip;
+    return mapped.slice(1).flatMap(part => [parseInt(part, 16) >> 8, parseInt(part, 16) & 255]).join(".");
+  } catch { return null; }
+}
+
 export function clientIp(headers: Headers): string {
-  const netlify = headers.get("x-nf-client-connection-ip")?.trim();
-  if (netlify) return netlify;
-  const fwd = headers.get("x-forwarded-for")?.split(",").at(-1)?.trim();
-  return headers.get("x-real-ip")?.trim() || fwd || "unknown";
+  const host = trustedPlatform();
+  const raw = host === "vercel" ? headers.get("x-vercel-forwarded-for") ?? headers.get("x-real-ip")
+    : host === "netlify" ? headers.get("x-nf-client-connection-ip")
+    : host === "cloudflare" ? headers.get("cf-connecting-ip")
+    : host === "forwarded" ? headers.get("x-forwarded-for")?.split(",").at(-1)
+    : null;
+  return canonicalIp(raw) ?? "unknown";
 }
 
 export interface Geo {
@@ -116,8 +137,20 @@ const coord = (n: unknown, max: number): number | null =>
  * enough to find anyone.
  */
 export function geoFromHeaders(headers: Headers): Geo {
-  const raw = headers.get("x-nf-geo");
-  if (raw) {
+  const host = trustedPlatform();
+  if (host === "vercel" || host === "cloudflare") {
+    const code = headers.get(host === "vercel" ? "x-vercel-ip-country" : "cf-ipcountry");
+    const countryCode = code && /^[a-z]{2}$/i.test(code) ? code.toUpperCase() : null;
+    if (host === "cloudflare") return { ...NO_GEO, countryCode };
+    const city = headers.get("x-vercel-ip-city");
+    return {
+      ...NO_GEO, countryCode, city: city ? clip(decode(city.slice(0, 300)), 80) : null,
+      lat: coord(Number(headers.get("x-vercel-ip-latitude") || NaN), 90),
+      lon: coord(Number(headers.get("x-vercel-ip-longitude") || NaN), 180),
+    };
+  }
+  const raw = host === "netlify" && headers.get("x-nf-geo");
+  if (raw && raw.length <= 4096) {
     try {
       const text = raw.trim().startsWith("{") ? raw : base64ToText(raw);
       const g = JSON.parse(text) as {
@@ -138,8 +171,7 @@ export function geoFromHeaders(headers: Headers): Geo {
       /* fall through */
     }
   }
-  const code = clip(headers.get("x-country"), 2);
-  return code ? { ...NO_GEO, countryCode: code.toUpperCase() } : NO_GEO;
+  return NO_GEO;
 }
 
 export interface SecurityEventInput {
