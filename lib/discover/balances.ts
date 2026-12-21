@@ -3,7 +3,7 @@ import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../config";
 import { shortAddress } from "../format";
 
 export type Balance = { feeUnavailable?: boolean; harvestId?: string; label: string; amount: string; raw?: bigint; decimals?: number; lamports?: bigint; account?: string; mint?: string; positionMint?: string; rewardIndex?: number; incentive?: boolean };
-export type Result = { items: Balance[]; warning?: string; note?: string; unavailable?: boolean };
+export type Result = { positionMints?: string[]; items: Balance[]; warning?: string; note?: string; unavailable?: boolean };
 export type TokenBalance = { label: string; raw: bigint; account: string; mint: string; positionMint?: string; rewardIndex?: number; incentive?: boolean };
 
 export const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
