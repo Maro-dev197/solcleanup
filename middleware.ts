@@ -9,7 +9,7 @@
  *      at 200). The page validates again with PublicKey.
  */
 import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server";
-import { clientIp, geoFromHeaders, inspectRequest } from "@/lib/security/detect";
+import { clientIp, geoFromHeaders, inspectRequest, trustedPlatform } from "@/lib/security/detect";
 import { isBanned, logEventEdge } from "@/lib/security/edgeDb";
 
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -44,7 +44,7 @@ export async function middleware(req: NextRequest, event: NextFetchEvent) {
   const { pathname, search } = req.nextUrl;
   const userAgent = req.headers.get("user-agent") ?? "";
 
-  if (ip !== "unknown" && (await isBanned(ip))) return forbidden();
+  if (ip === "unknown" ? !!trustedPlatform() : await isBanned(ip)) return forbidden();
 
   const threat = inspectRequest(pathname, search, userAgent);
   if (threat) {
@@ -54,7 +54,7 @@ export async function middleware(req: NextRequest, event: NextFetchEvent) {
         kind: threat.kind,
         severity: threat.severity,
         method: req.method,
-        path: `${pathname}${search}`,
+        path: pathname,
         detail: threat.detail,
         userAgent,
         geo: geoFromHeaders(req.headers),
