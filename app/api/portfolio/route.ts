@@ -18,7 +18,11 @@ import { FEE_WALLET } from "@/lib/config";
 import { additionalActivity, readClaim, type PortfolioClaim } from "@/lib/portfolio";
 export type { PortfolioClaim } from "@/lib/portfolio";
 
+export const dynamic = "force-dynamic";
 const PAGE = 1000;
+const MAX_PAGES = 5;
+const MAX_RECEIPTS = 100;
+const RETRY_MS = 30_000;
 const HISTORY_TIMEOUT_MS = 10000;
 const WALLET_CACHE_MS = 60_000;
 const FEE_REFRESH_MS = 15_000;
@@ -27,10 +31,12 @@ const FEE_REFRESH_MS = 15_000;
 
 const feeIndex = { sigs: new Set<string>(), newest: null as string | null, oldestTime: Number.POSITIVE_INFINITY, at: 0 };
 
+// Resume capped backfills without committing the newest signature too early.
+let backfill: { before: string; newest: string | null } | undefined;
 let refreshing: Promise<void> | undefined;
 
 async function refreshFeeIndex(c: Connection) {
-  if (Date.now() - feeIndex.at < FEE_REFRESH_MS && feeIndex.newest) return;
+  if (Date.now() - feeIndex.at < FEE_REFRESH_MS && (feeIndex.newest || backfill)) return;
   refreshing ??= readFeePages(c).finally(() => { refreshing = undefined; });
   return refreshing;
 }
@@ -40,9 +46,9 @@ async function readFeePages(c: Connection) {
   // Keep the previous cursor until every page succeeds. Advancing on page
   // one would permanently skip the rest of the history after an RPC failure.
   const until = feeIndex.newest ?? undefined;
-  let newest = feeIndex.newest;
-  let before: string | undefined;
-  for (;;) {
+  let newest = backfill?.newest ?? feeIndex.newest;
+  let before = backfill?.before;
+  for (let i = 0; i < MAX_PAGES; i++) {
     const page: ConfirmedSignatureInfo[] = await c.getSignaturesForAddress(fee, { limit: PAGE, before, until }, "confirmed");
     if (page.length === 0) break;
     for (const s of page) {
@@ -51,8 +57,15 @@ async function readFeePages(c: Connection) {
     }
     if (before === undefined) newest = page[0]?.signature ?? newest;
     if (page.length < PAGE) break;
-    before = page[page.length - 1]?.signature;
+    if (page.at(-1)!.signature === before) throw new Error("Repeated fee cursor");
+    before = page.at(-1)!.signature;
+    if (i + 1 === MAX_PAGES) {
+      backfill = { before, newest };
+      feeIndex.at = Date.now();
+      return;
+    }
   }
+  backfill = undefined;
   feeIndex.newest = newest;
   feeIndex.at = Date.now();
 }
@@ -108,12 +121,14 @@ async function indexedPlan(key: string, c: Connection, signal: AbortSignal) {
   ]);
   // Unclassified treasury entries usually belong to unrelated payers.
   // Intersect first instead of consuming the transaction quota on them.
+  let partial = false;
   if (signatures.size > saved.length) {
     const candidates = new Set(signatures);
     for (const row of saved) candidates.delete(row.signature);
     let before: string | undefined;
     const wallet = new PublicKey(key);
-    while (candidates.size) {
+    for (let i = 0; candidates.size; i++) {
+      if (i >= MAX_PAGES) { partial = true; break; }
       const page = await c.getSignaturesForAddress(wallet, { limit: PAGE, before }, "confirmed");
       for (const row of page) if (!row.err) candidates.delete(row.signature);
       if (page.length < PAGE) break;
@@ -122,7 +137,7 @@ async function indexedPlan(key: string, c: Connection, signal: AbortSignal) {
     }
     for (const sig of candidates) signatures.delete(sig);
   }
-  return { signatures, saved, partial: false };
+  return { signatures, saved, partial };
 }
 
 // No database or the index is behind. Intersect the public signature lists.
@@ -130,7 +145,9 @@ async function chainPlan(wallet: PublicKey, c: Connection) {
   await refreshFeeIndex(c);
   const signatures = new Set<string>();
   let before: string | undefined;
-  while (feeIndex.sigs.size) {
+  let partial = !!backfill;
+  for (let i = 0; feeIndex.sigs.size; i++) {
+    if (i >= MAX_PAGES) { partial = true; break; }
     const page = await c.getSignaturesForAddress(wallet, { limit: PAGE, before }, "confirmed");
     for (const s of page) if (!s.err && feeIndex.sigs.has(s.signature)) signatures.add(s.signature);
     const last = page.at(-1);
@@ -138,12 +155,12 @@ async function chainPlan(wallet: PublicKey, c: Connection) {
     if (last.signature === before) throw new Error("Repeated history page");
     before = last.signature;
   }
-  return { signatures, saved: [], partial: false };
+  return { signatures, saved: [], partial };
 }
 
-async function readHistory(wallet: PublicKey, previous: PortfolioClaim[]): Promise<Result> {
+async function readHistory(wallet: PublicKey, previous: PortfolioClaim[], signal: AbortSignal): Promise<Result> {
   const key = wallet.toBase58();
-  const deadline = AbortSignal.timeout(HISTORY_TIMEOUT_MS);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(HISTORY_TIMEOUT_MS)]);
   let publicFallback = false;
   const c = portfolioConnection(deadline, () => { publicFallback = true; });
   const indexed = await indexedPlan(key, c, deadline).catch(() => null);
@@ -154,16 +171,18 @@ async function readHistory(wallet: PublicKey, previous: PortfolioClaim[]): Promi
     snapshot(key, deadline).catch(() => null),
   ]);
   const known = new Map<string, PortfolioClaim>();
-  for (const claim of saved ?? []) if (plan.signatures.has(claim.signature)) known.set(claim.signature, claim);
-  for (const claim of previous) if (plan.signatures.has(claim.signature) && !known.has(claim.signature))
+  for (const claim of saved ?? []) if (plan.partial || plan.signatures.has(claim.signature)) known.set(claim.signature, claim);
+  for (const claim of previous) if ((plan.partial || plan.signatures.has(claim.signature)) && !known.has(claim.signature))
     known.set(claim.signature, claim);
   // Only discover new claims here. The details endpoint already reads the
   // indexed transactions progressively on both private and public RPCs.
   const missing = [...plan.signatures].filter(sig => !known.has(sig));
   const options = { maxSupportedTransactionVersion: 0, commitment: "confirmed" } as const;
-  let partial = plan.partial;
+  let partial = plan.partial || missing.length > MAX_RECEIPTS;
+  if (partial) missing.splice(MAX_RECEIPTS);
   let batchSize = publicFallback ? 4 : 10;
   for (let i = 0; i < missing.length;) {
+    if (deadline.aborted) { partial = true; break; }
     const group = missing.slice(i, i + batchSize);
     try {
       const txs = group.length === 1
@@ -244,7 +263,22 @@ async function details(wallet: string, params: URLSearchParams, signal: AbortSig
   return NextResponse.json({ claims, publicRpc, throttled, partial: claims.length !== signatures.length });
 }
 
+// Keep wallet-specific replies, including errors and rate limits, off shared caches.
 export async function GET(req: Request) {
+  const response = await getPortfolio(req);
+  response.headers.set("Cache-Control", "private, no-store");
+  response.headers.set("Netlify-CDN-Cache-Control", "no-store");
+  response.headers.set("Netlify-Vary", "query");
+  return response;
+}
+
+const retries = new Map<string, number>();
+function cooldown(key: string) {
+  if (retries.size >= 512) retries.delete(retries.keys().next().value!);
+  retries.set(key, Date.now() + RETRY_MS);
+}
+
+async function getPortfolio(req: Request) {
   const params = new URL(req.url).searchParams;
   const view = params.get("view");
   const limited = await rateLimit(req, view === "details" ? LIMITS.receipts : LIMITS.portfolio);
@@ -256,7 +290,7 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Invalid wallet" }, { status: 400 });
   }
   const key = wallet.toBase58();
-  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(view === "rewards" ? 22000 : 11000)]);
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(view === "rewards" ? 10000 : 11000)]);
   try {
     if (view === "details") return await details(key, params, signal);
     if (view === "wallet") {
@@ -272,18 +306,23 @@ export async function GET(req: Request) {
       });
     }
     if (view === "rewards") {
+      if ((retries.get("reward:" + key) ?? 0) > Date.now())
+        return NextResponse.json({ claims: [], partial: true });
       const claims: PortfolioClaim[] = [];
-      await additionalActivity(portfolioConnection(signal), key, signal, batch => claims.push(...batch));
-      return NextResponse.json({ claims });
+      const complete = await additionalActivity(portfolioConnection(signal), key, signal, batch => claims.push(...batch));
+      if (!complete) cooldown("reward:" + key);
+      return NextResponse.json(complete ? { claims } : { claims, partial: true });
     }
   } catch (error) {
+    if (view === "rewards" && !req.signal.aborted) cooldown("reward:" + key);
     if (/429|rate limit|too many requests/i.test(String(error))) {
       return NextResponse.json({ error: "Busy history provider" }, { status: 429, headers: { "Retry-After": "11" } });
     }
     return NextResponse.json({ error: "History temporarily unavailable" }, { status: 502 });
   }
   const hit = walletCache.get(key);
-  if (hit && !hit.result.partial && Date.now() - hit.at < WALLET_CACHE_MS) return withReceipts(key, hit.result);
+  if ((retries.get(key) ?? 0) > Date.now()) return NextResponse.json({ error: "History temporarily unavailable" }, { status: 502 });
+  if (hit && Date.now() - hit.at < (hit.result.partial ? RETRY_MS : WALLET_CACHE_MS)) return withReceipts(key, hit.result);
 
   // An empty or unavailable index is never evidence of an empty wallet.
   if (params.get("view") === "quick") {
@@ -293,7 +332,7 @@ export async function GET(req: Request) {
   try {
     let request = pending.get(key);
     if (!request) {
-      request = readHistory(wallet, hit?.result.claims ?? []).then(result => {
+      request = readHistory(wallet, hit?.result.claims ?? [], signal).then(result => {
         if (walletCache.size >= 256) walletCache.delete(walletCache.keys().next().value!);
         walletCache.set(key, { at: Date.now(), result });
         return result;
@@ -303,7 +342,13 @@ export async function GET(req: Request) {
     return withReceipts(key, await request);
   } catch {
     const claims = hit?.result.claims.length ? hit.result.claims : await snapshot(key).catch(() => null);
-    if (claims?.length) return withReceipts(key, { claims, partial: true });
+    if (claims?.length) {
+      const result = { claims, partial: true };
+      if (walletCache.size >= 256) walletCache.delete(walletCache.keys().next().value!);
+      walletCache.set(key, { at: Date.now(), result });
+      return withReceipts(key, result);
+    }
+    if (!req.signal.aborted) cooldown(key);
     return NextResponse.json({ error: "Couldn't read this wallet's history right now" }, { status: 502 });
   }
 }
