@@ -16,7 +16,7 @@ export async function scanEstimate(scan: ScanResult, results: Results, loadPrice
   const rows = rewardRows(results);
   const rewards = netRewards(rows.flatMap((row) => row.items));
   // The app keeps reward destinations open. Their excess can still be withdrawn.
-  const accounts = protectDestinations(new PublicKey(scan.owner), scan.accounts, rows);
+  const accounts = protectDestinations(new PublicKey(scan.owner), scan.accounts, rows, results);
   const totals = computeTotals(accounts);
   const empty = new Set(accounts.filter((a) => a.status === "empty").map((a) => a.address));
   const stranded = scan.stranded && {
