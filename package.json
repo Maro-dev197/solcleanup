@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test:discover": "node --import tsx --test scripts/discover.test.ts scripts/harvest.test.ts scripts/walletBatch.test.ts scripts/history.test.ts scripts/portfolio.test.ts",
     "check:release": "tsx scripts/check-release.ts",
-    "scan": "tsx scripts/scan-cli.ts"
+    "scan": "tsx scripts/scan-cli.ts",
+    "test:security": "node --import tsx --test scripts/security.test.ts"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",
@@ -23,6 +24,7 @@
     "@solana/wallet-adapter-solflare": "^0.6.33",
     "@solana/web3.js": "^1.98.4",
     "@supabase/supabase-js": "^2.119.0",
+    "bigint-buffer": "file:./vendor/solana-bigint",
     "cobe": "2.0.1",
     "framer-motion": "^12.23.0",
     "geist": "^1.4.2",
@@ -44,6 +46,7 @@
   "overrides": {
     "next": {
       "postcss": "^8.5.33"
-    }
+    },
+    "terser": "^5.51.3"
   }
 }
