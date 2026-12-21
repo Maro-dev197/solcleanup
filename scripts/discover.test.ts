@@ -745,7 +745,7 @@ test("one slider review includes native cashback, six empty accounts and two exp
   const fetchBefore = global.fetch;
   global.fetch = async () => new Response("{}", { status: 200 });
   try {
-    const steps = await prepareReview(connection, owner, jobs);
+    const { steps } = await prepareReview(connection, owner, jobs);
     assert.equal(steps.length, 1);
     const { action, change } = steps[0]!.preview;
     assert.equal(action.minimumGain, 16080592n);
@@ -764,6 +764,123 @@ test("one slider review includes native cashback, six empty accounts and two exp
   }
 });
 
+test("a missing G route leaves seven Token-2022 burns in review without touching G or counting its rent", async (t) => {
+  const { splitCleanup } = await import("../lib/cleanup");
+  const { computeTotals } = await import("../lib/scan");
+  const { selectedJobs } = await import("../lib/discover/review");
+  const { swapJobs } = await import("../lib/discover/sweep");
+  const { prepareReview, reviewChange } = await import("../lib/discover/prepareReview");
+  const owner = Keypair.generate().publicKey;
+  const program = new PublicKey(TOKEN_2022_PROGRAM_ID);
+  const accounts: import("../lib/scan").ScannedAccount[] = [
+    "G", "TURBOFRO", "FRIES", "BetOnBlak", "FOMOCAT", "ONLYDEGEN", "EVIL", "INUX",
+  ].map((symbol, i) => ({
+    address: Keypair.generate().publicKey.toBase58(), mint: Keypair.generate().publicKey.toBase58(),
+    programId: TOKEN_2022_PROGRAM_ID, kind: "token", status: i ? "dust" : "protected",
+    lamports: 770000, decimals: 6, uiAmount: i ? 0.01 : 304494.02, amountRaw: i ? "10000" : "304494020000",
+    valueUsd: i ? 0.001 : 0.25, priceUsd: i ? 0.1 : 0.25 / 304494.02, closable: true,
+    burn: !!i, swapCandidate: true, reasons: [], program: "token2022", frozen: false,
+    closeAuthority: null, symbol, name: "", logo: null, harvest: false,
+  }));
+  const g = accounts[0]!;
+  const scan = { owner: owner.toBase58(), accounts, totals: computeTotals(accounts), solPriceUsd: 60, scannedAt: 1 };
+  const { swaps, closes } = splitCleanup(accounts);
+  assert.deepEqual(swaps, [g]);
+  assert.equal(closes.length, 7);
+  const token = Buffer.alloc(165), mint = Buffer.alloc(82);
+  token.set(new PublicKey(g.mint).toBytes());
+  token.set(owner.toBytes(), 32);
+  token.writeBigUInt64LE(BigInt(g.amountRaw), 64);
+  token[108] = 1;
+  mint[44] = g.decimals;
+  mint[45] = 1;
+  const netRent = computeTotals(closes, new Set(closes.map(a => a.address))).netLamports;
+  const connection = rpc({
+    getMultipleAccountsInfo: async (keys: PublicKey[]) => keys[0]!.equals(owner) ? [{ lamports: 10000000 }]
+      : [info(token, program, g.lamports), info(mint, program), null],
+    getMultipleParsedAccounts: async (keys: PublicKey[]) => ({ value: keys.map((key) => {
+      const a = closes.find(a => key.toBase58() === a.address)!;
+      return { data: { parsed: { info: { owner: scan.owner, mint: a.mint,
+        tokenAmount: { amount: a.amountRaw, uiAmount: a.uiAmount } } } } };
+    }) }),
+    getMinimumBalanceForRentExemption: async () => 1000000,
+    getBalance: async () => 10000000,
+    getRecentPrioritizationFees: async () => [],
+    getLatestBlockhash: async () => ({ blockhash: USDC }),
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async (tx: import("@solana/web3.js").VersionedTransaction, options: { replaceRecentBlockhash?: boolean }) => {
+      const batch = closes.filter(a => tx.message.staticAccountKeys.some(k => k.toBase58() === a.address));
+      const rent = computeTotals(batch, new Set(batch.map(a => a.address))).netLamports;
+      return { value: { err: null, unitsConsumed: 80000, accounts: options.replaceRecentBlockhash ?
+        batch.map(() => null) : [{ lamports: 10000000 + rent - 5000 }] } };
+    },
+  });
+  const quotes: URLSearchParams[] = [];
+  let status = 400;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.includes("/price/")) return Response.json(Object.fromEntries(closes.map(a => [a.mint, { usdPrice: a.priceUsd }])));
+    quotes.push(new URL(url).searchParams);
+    return Response.json({ error: "No routes found" }, { status });
+  });
+  const swapsOnly = swapJobs(connection, owner, swaps, 60);
+  const jobs = [...selectedJobs(connection, owner, scan, [], closes, true), ...swapsOnly];
+  const { steps, skipped } = await prepareReview(connection, owner, jobs);
+  assert.equal(quotes.length, 2);
+  assert.equal(quotes[0]!.get("maxBytes"), "850");
+  assert.equal(quotes[1]!.has("maxBytes"), false);
+  for (const quote of quotes) {
+    assert.equal(quote.get("amount"), g.amountRaw);
+    assert.equal(quote.get("inputMint"), g.mint);
+    assert.equal(quote.get("slippageBps"), "50");
+  }
+  assert.deepEqual(skipped.map(s => s.account), [g]);
+  assert.match(skipped[0]!.reason, /no route/);
+  assert.equal(reviewChange(steps), BigInt(netRent - 5000 * steps.length));
+  const ixs = steps.flatMap(step => step.preview.action.instructions);
+  assert.equal(ixs.filter(ix => ix.programId.equals(program) && ix.data[0] === 15).length, 7);
+  assert.equal(ixs.filter(ix => ix.programId.equals(program) && ix.data[0] === 9).length, 7);
+  assert.ok(ixs.every(ix => ix.keys.every(k => ![g.address, g.mint].includes(k.pubkey.toBase58()))));
+  status = 429;
+  const retry = await prepareReview(connection, owner, swapsOnly);
+  assert.equal(quotes.length, 3);
+  assert.deepEqual(retry.steps, []);
+  assert.match(retry.skipped[0]!.reason, /busy/);
+  status = 200;
+  // A malformed success is not a quote outage. Never sign around a bad route.
+  await assert.rejects(prepareReview(connection, owner, jobs), /unsupported route/);
+});
+
+test("an unavailable swap cannot qualify another small swap, and retry rebuilds the original selection", async () => {
+  const { prepareReview } = await import("../lib/discover/prepareReview");
+  const { SwapUnavailable } = await import("../lib/discover/sweep");
+  const { SystemProgram } = await import("@solana/web3.js");
+  let unavailable = true;
+  const jobs = ["A", "B"].map(label => ({
+    label, swap: { address: label, valueUsd: 0.06 } as import("../lib/scan").ScannedAccount,
+    build: async () => {
+      if (label === "A" && unavailable) throw new SwapUnavailable("No route.");
+      return { title: label, details: [], recheck: async () => {}, expires: Date.now() + 90000,
+        instructions: [SystemProgram.transfer({ fromPubkey: wallet, toPubkey: new PublicKey(USDC), lamports: 1 })] };
+    },
+  }));
+  const first = await prepareReview(rpc({}), wallet, jobs);
+  assert.deepEqual(first.steps, []);
+  assert.match(first.skipped[1]!.reason, /another available swap/);
+  const connection = rpc({
+    getLatestBlockhash: async () => ({ blockhash: USDC }),
+    getMultipleAccountsInfo: async () => [{lamports: 100000}],
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async () => ({ value: { err: null, accounts: [{lamports: 110000}] } }),
+  });
+  jobs[1]!.swap.valueUsd = 0.08;
+  const partial = await prepareReview(connection, wallet, jobs);
+  assert.deepEqual(partial.steps.map(s => s.preview.action.title), ["B"]);
+  unavailable = false;
+  const retry = await prepareReview(connection, wallet, jobs);
+  assert.deepEqual(retry.steps.map(s => s.preview.action.title), ["A", "B"]);
+  assert.deepEqual(retry.skipped, []);
+});
+
 test("independent approvals share one review and a failed job blocks the whole preview", async () => {
   const { prepareReview } = await import("../lib/discover/prepareReview");
   const { SystemProgram } = await import("@solana/web3.js");
@@ -777,7 +894,7 @@ test("independent approvals share one review and a failed job blocks the whole p
     title: label, details: [], recheck: async () => {},
     instructions: [SystemProgram.transfer({fromPubkey: wallet, toPubkey: new PublicKey(USDC), lamports: 1})],
   }) }));
-  const steps = await prepareReview(connection, wallet, jobs);
+  const { steps } = await prepareReview(connection, wallet, jobs);
   assert.deepEqual(steps.map((s) => s.preview.action.title), ["Reward", "Rent"]);
   await assert.rejects(prepareReview(connection, wallet, [...jobs, {
     label: "Changed", build: async () => { throw new Error("balance changed"); },
@@ -811,7 +928,7 @@ test("eight independent previews use one blockhash and two workers without reord
     },
   }));
   const progress: number[] = [];
-  const steps = await prepareReview(connection, wallet, jobs, () => true, (n) => progress.push(n));
+  const { steps } = await prepareReview(connection, wallet, jobs, () => true, (n) => progress.push(n));
   assert.equal(hashes, 1);
   assert.equal(peak, 2);
   assert.equal(calls, 8);
@@ -1052,7 +1169,7 @@ test("rent cannot mask an uneconomic swap", async () => {
 });
 
 test("Sweep builds exactly one 3% fee and returns all three accounts to the owner", async (t) => {
-  const { sweep } = await import("../lib/discover/sweep");
+  const { sweep, SwapUnavailable } = await import("../lib/discover/sweep");
   const { getAssociatedTokenAddressSync } = await import("@solana/spl-token");
   const owner = Keypair.generate().publicKey;
   const input = new PublicKey(USDC), output = new PublicKey(WSOL_MINT);
@@ -1074,6 +1191,8 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
   mint[44] = 6;
   mint[45] = 1;
   let platform = false;
+  let fallback = false, oversize = false;
+  let compactTaker: string | null = null;
   const connection = rpc({
     getMultipleAccountsInfo: async () => [token(input, owner), info(mint, program), platform ? token(output, wallet) : null],
     getMinimumBalanceForRentExemption: async () => 1000000,
@@ -1082,10 +1201,21 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
     const params = new URL(url).searchParams;
     assert.equal(params.get("platformFeeBps"), platform ? "300" : null);
     assert.equal(params.get("feeAccount"), platform ? feeAta.toBase58() : null);
+    if (fallback && params.has("maxBytes")) {
+      compactTaker = params.get("taker");
+      return Response.json({ error: "No routes found" }, { status: 400 });
+    }
+    if (fallback) {
+      assert.ok(compactTaker);
+      assert.equal(params.get("taker"), compactTaker);
+      assert.equal(params.has("maxAccounts"), false);
+      compactTaker = null;
+    }
     const trader = new PublicKey(params.get("taker")!);
     const keys = [trader, getAssociatedTokenAddressSync(input, trader), getAssociatedTokenAddressSync(output, trader),
       input, output, program, program, jup, PublicKey.findProgramAddressSync([Buffer.from("__event_authority")], jup)[0], jup];
     if (platform) keys.push(feeAta);
+    if (oversize) keys.push(...Array.from({ length: 24 }, () => Keypair.generate().publicKey));
     const data = dataFor(38, "bb64facc31c4af14");
     data.writeBigUInt64LE(80000n, 8);
     data.writeBigUInt64LE(1000000n, 16);
@@ -1110,6 +1240,12 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
     assert.ok(closes.every(ix => ix.keys[1]!.pubkey.equals(owner)));
     assert.ok(closes.some(ix => ix.keys[0]!.pubkey.equals(account)));
   }
+  fallback = true;
+  const retried = await sweep(connection, owner, a, 80);
+  assert.equal(retried.minimumGain, 965000n + 995000n);
+  oversize = true;
+  await assert.rejects(sweep(connection, owner, a, 80), (e: Error) =>
+    e instanceof SwapUnavailable && /too large/.test(e.message));
 });
 
 test("balance labels never round up to either swap threshold", async () => {
