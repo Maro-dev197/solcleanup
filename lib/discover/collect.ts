@@ -24,7 +24,7 @@ export type Harvest = {
   label: string;
   build: () => Promise<Action>;
 };
-export type Discovery = { plans: Harvest[]; incomplete?: boolean };
+export type Discovery = { positionMints?: string[]; plans: Harvest[]; incomplete?: boolean };
 
 // Build only known collection instructions. Receiving accounts are always derived locally.
 export async function payout(connection: Connection, owner: PublicKey, title: string, mints: PublicKey[],
@@ -62,6 +62,7 @@ export function verifyNft(connection: Connection, owner: PublicKey, mint: Public
 export async function quoteHarvests(connection: Connection, owner: PublicKey, discovery: Discovery): Promise<Result> {
   const { plans } = discovery;
   const result: Result = { items: [] };
+  if (discovery.positionMints) result.positionMints = discovery.positionMints;
   const deadline = Date.now() + 15000;
   const warning = "Some positions couldn’t be simulated. Check available SOL for account deposits and try again.";
   if (discovery.incomplete) result.warning = "Some positions could not be verified. Only verified amounts are included.";
