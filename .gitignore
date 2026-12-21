@@ -7,6 +7,8 @@ out
 *.tsbuildinfo
 next-env.d.ts
 .vercel
+/.netlify/
+/supabase/.temp/
 
 # impeccable-live-ignore-start
 .impeccable/hook.cache.json
