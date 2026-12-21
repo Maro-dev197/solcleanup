@@ -6,11 +6,11 @@
  *   - Empty accounts (raw balance exactly 0) are closable.
  *   - Dust (priced, worth under VALUE_THRESHOLD_USD) can be burned then closed,
  *     but only when the user opts in; it is never selected by default.
- *   - Anything worth VALUE_THRESHOLD_USD or more, NFTs, LP and staking tokens and
+ *   - Anything worth VALUE_THRESHOLD_USD or more, NFTs and
  *     unpriced balances are protected: never in a default selection, but the
  *     user may tick them one by one to burn and close.
  *   - Frozen accounts, foreign close authorities, Token-2022 confidential
- *     balances, unverifiable mints and wrapped SOL balances are hard-blocked
+ *     balances, LP and staking tokens, unverifiable mints and wrapped SOL balances are hard-blocked
  *     and can never be selected.
  *   - Token-2022 accounts holding withheld transfer fees are closable: the
  *     close is preceded by harvestWithheldTokensToMint, which moves those fees
@@ -39,6 +39,7 @@ import { fetchCnfts, type CnftInfo } from "./cnft";
 import { PUMP_AMM_PROGRAM_ID, fetchPumpRewards, type PumpRewardInfo } from "./pump";
 import { getAssociatedTokenAddressSync, NATIVE_MINT_2022 } from "@solana/spl-token";
 import { findExcess, type Candidate, type Stranded } from "./excess";
+import { delay } from "./abort";
 import { sweepAssets } from "./das";
 
 export type AccountStatus = "empty" | "dust" | "protected";
@@ -143,7 +144,7 @@ export const feeFor = (rentLamports: number): number => Math.floor((rentLamports
 // Fetch
 // ---------------------------------------------------------------------------
 
-async function fetchMints(connection: Connection, mints: string[]): Promise<Map<string, MintData>> {
+async function fetchMints(connection: Connection, mints: string[], signal?: AbortSignal): Promise<Map<string, MintData>> {
   const out = new Map<string, MintData>();
   const keys = mints.map((m) => new PublicKey(m));
   const slices: PublicKey[][] = [];
@@ -156,11 +157,12 @@ async function fetchMints(connection: Connection, mints: string[]): Promise<Map<
         const slice = slices[next++] as PublicKey[];
         let infos: Awaited<ReturnType<Connection["getMultipleParsedAccounts"]>> | undefined;
         for (let attempt = 0; !infos; attempt++) {
+          signal?.throwIfAborted();
           try {
             infos = await connection.getMultipleParsedAccounts(slice, { commitment: "confirmed" });
           } catch (e) {
             if (attempt >= 3) throw e;
-            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+            await delay(1500 * (attempt + 1), signal);
           }
         }
         infos.value.forEach((info, j) => {
@@ -273,20 +275,21 @@ function classify(
   hard.push(...raw.extensionReasons);
   if (!mint) hard.push("Mint could not be verified");
   if (raw.amountRaw === "unknown") hard.push("Balance could not be read");
-  if (raw.mint === WSOL_MINT && !isZero) hard.push("Wrapped SOL balance — unwrap it in your wallet");
+  if (raw.native && !isZero) hard.push("Wrapped SOL balance — unwrap it in your wallet");
   if (hard.length > 0) return { status: "protected", reasons: hard, valueUsd, selectable: false };
 
-  // --- Soft protections: kept out of every default, but the user may pick them to burn and close. ---
-  const soft: string[] = [];
+  // Funded pool and staking accounts cannot be selected. Empty ones still require manual review.
+  const protectedReasons: string[] = [];
   const lst = LST_MINTS[raw.mint];
-  if (lst) soft.push(`Liquid staking token (${lst})`);
+  if (lst) protectedReasons.push(`Liquid staking token (${lst})`);
   const lpByAuthority = mint?.mintAuthority ? LP_MINT_AUTHORITIES[mint.mintAuthority] : undefined;
   const label = `${meta?.symbol ?? ""} ${meta?.name ?? ""}`.trim();
   const lpByName = label.length > 0 && LP_NAME_PATTERNS.some((re) => re.test(label));
-  if (lpByAuthority) soft.push(`LP token (${lpByAuthority})`);
-  else if (lpByName) soft.push("Looks like an LP or pool token");
-  if (mint && mint.decimals === 0 && mint.supply === "1") soft.push("NFT");
-  if (soft.length > 0) return { status: "protected", reasons: soft, valueUsd, selectable: true };
+  if (lpByAuthority) protectedReasons.push(`LP token (${lpByAuthority})`);
+  else if (lpByName) protectedReasons.push("Looks like an LP or pool token");
+  if (!isZero && protectedReasons.length) return { status: "protected", reasons: protectedReasons, valueUsd, selectable: false };
+  if (mint && mint.decimals === 0 && mint.supply === "1") protectedReasons.push("NFT");
+  if (protectedReasons.length > 0) return { status: "protected", reasons: protectedReasons, valueUsd, selectable: true };
 
   // --- Balance-based classification ---
   if (isZero) return { status: "empty", reasons: [], valueUsd: 0, selectable: true };
@@ -340,6 +343,7 @@ export async function scanWallet(
   onProgress?: (p: ScanProgress) => void,
   scope: "dashboard" | "scan" = "dashboard",
   includeExcess = false,
+  signal?: AbortSignal,
 ): Promise<ScanResult> {
   const ownerStr = owner.toBase58();
   const report = (phase: ScanPhase, label: string, fraction: number) =>
@@ -373,11 +377,12 @@ export async function scanWallet(
   report("mints", `Reading ${mints.length.toLocaleString("en-US")} token mints`, 0.5);
   // Mint data and the DAS asset sweep (names, known prices, cNFTs) run side by side.
   const [mintData, sweep] = await Promise.all([
-    mints.length > 0 ? fetchMints(connection, mints) : Promise.resolve(new Map<string, MintData>()),
+    mints.length > 0 ? fetchMints(connection, mints, signal) : Promise.resolve(new Map<string, MintData>()),
     !connection.rpcEndpoint || connection.rpcEndpoint.endsWith("/api/rpc")
-      ? null : sweepAssets(connection.rpcEndpoint, ownerStr, raws.length).catch(() => null),
+      ? null : sweepAssets(connection.rpcEndpoint, ownerStr, raws.length, signal).catch(() => null),
   ]);
 
+  signal?.throwIfAborted();
   report("market", "Fetching prices and token names", 0.75);
   // NFTs: accounts holding exactly 1 of a 0-decimal, supply-1 mint.
   const nftCandidates = raws.filter((r) => {
@@ -402,7 +407,7 @@ export async function scanWallet(
     const missing = new Set(raws.filter((r) => r.amountRaw !== "0" && !meta.has(r.mint)).map((r) => r.mint));
     emptyMints.push(...Array.from(missing).slice(0, 100 - emptyMints.length));
   }
-  if (emptyMints.length > 0) for (const [k, v] of await fetchTokenMeta(emptyMints)) meta.set(k, v);
+  if (emptyMints.length > 0) for (const [k, v] of await fetchTokenMeta(emptyMints, undefined, signal)) meta.set(k, v);
 
   // Prices: Jupiter for every non-zero balance, within a time budget. SOL rides
   // along in the first request. Where the RPC also has a price we keep the
@@ -410,16 +415,17 @@ export async function scanWallet(
   // Anything still unpriced stays protected.
   const held = [...new Set(raws.filter((r) => r.amountRaw !== "0").map((r) => r.mint))];
   const pricedMints = [WSOL_MINT, ...held];
-  const jup = await fetchPrices(pricedMints);
+  const jup = await fetchPrices(pricedMints, undefined, signal);
   const prices = new Map(jup);
   for (const [mint, p] of sweep?.prices ?? []) prices.set(mint, Math.max(p, jup.get(mint) ?? 0));
 
   // Include unpriced balances so the burn review can identify them too.
   const metaMints = [...new Set(raws.filter((r) => r.amountRaw !== "0" && !meta.has(r.mint)).map((r) => r.mint))];
-  if (metaMints.length > 0) for (const [k, v] of await fetchTokenMeta(metaMints, 3_000)) meta.set(k, v);
+  if (metaMints.length > 0) for (const [k, v] of await fetchTokenMeta(metaMints, 3_000, signal)) meta.set(k, v);
   const solPriceUsd = prices.get(WSOL_MINT) ?? null;
 
   report("market", "Looking for NFTs", 0.88);
+  signal?.throwIfAborted();
   const [nfts, cnfts, pumpRewards] = await Promise.all([nftsP, cnftsP, pumpP]);
 
   const accounts: ScannedAccount[] = raws.map((raw) => {
@@ -427,7 +433,7 @@ export async function scanWallet(
     const price = prices.get(raw.mint) ?? null;
     const nft = nfts.get(raw.address);
     const pnft = nft?.tokenStandard === TokenStandard.ProgrammableNonFungible;
-    const { status, reasons, valueUsd, selectable, swapCandidate } = classify(raw, ownerStr, mintData.get(raw.mint), m, price, pnft);
+    const { status, reasons, valueUsd, selectable, swapCandidate } = classify(raw, ownerStr, mintData.get(raw.mint), m ?? (nft && { name: nft.name, symbol: "" }), price, pnft);
     const extra = nft ? nft.sources.reduce((sum: number, x: RentSource) => sum + x.lamports, 0) : 0;
     return {
       kind: nft ? "nft" : "token",
