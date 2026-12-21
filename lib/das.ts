@@ -7,6 +7,7 @@
  * Read-only, and the wallet address only goes to the RPC the app already
  * uses. Returns null when the RPC has no DAS API; callers fall back to Jupiter.
  */
+import { delay } from "./abort";
 import type { TokenMeta } from "./market";
 
 const PAGE = 1000;
@@ -26,24 +27,24 @@ export interface AssetSweep {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 
 /** One page, retried with backoff (free RPC plans rate-limit DAS hard). */
-async function pageWithRetry(endpoint: string, owner: string, n: number): Promise<unknown[]> {
+async function pageWithRetry(endpoint: string, owner: string, n: number, signal?: AbortSignal): Promise<unknown[]> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await page(endpoint, owner, n);
+      return await page(endpoint, owner, n, signal);
     } catch (e) {
       if (attempt >= 4) throw e;
-      await new Promise((r) => setTimeout(r, 700 * 2 ** attempt));
+      await delay(700 * 2 ** attempt, signal);
     }
   }
 }
 
-async function page(endpoint: string, owner: string, n: number): Promise<unknown[]> {
+async function page(endpoint: string, owner: string, n: number, signal?: AbortSignal): Promise<unknown[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PAGE_TIMEOUT_MS);
   try {
     const res = await fetch(endpoint, {
       method: "POST",
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -62,10 +63,10 @@ async function page(endpoint: string, owner: string, n: number): Promise<unknown
 }
 
 /** `expected` is the number of token accounts already found; it sizes the first wave of pages. */
-export async function sweepAssets(endpoint: string, owner: string, expected: number): Promise<AssetSweep | null> {
+export async function sweepAssets(endpoint: string, owner: string, expected: number, signal?: AbortSignal): Promise<AssetSweep | null> {
   let first: unknown[];
   try {
-    first = await pageWithRetry(endpoint, owner, 1);
+    first = await pageWithRetry(endpoint, owner, 1, signal);
   } catch {
     return null;
   }
@@ -78,10 +79,10 @@ export async function sweepAssets(endpoint: string, owner: string, expected: num
     const want = Math.min(MAX_PAGES, Math.max(2, Math.ceil((expected + 1) / PAGE) + 1));
     await Promise.all(
       Array.from({ length: Math.min(LANES, want - 1) }, async () => {
-        while (!done && next <= MAX_PAGES) {
+        while (!signal?.aborted && !done && next <= MAX_PAGES) {
           const n = next++;
           try {
-            const items = await pageWithRetry(endpoint, owner, n);
+            const items = await pageWithRetry(endpoint, owner, n, signal);
             pages[n - 1] = items;
             if (items.length < PAGE) done = true;
           } catch {
