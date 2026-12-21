@@ -1,4 +1,6 @@
 // Read-only release checks. Never print URLs, payloads, keys or provider errors.
+import { trustedPlatform } from "../lib/security/detect";
+import { dedicatedRpc } from "../lib/server/rpcConfig";
 import { loadEnvConfig } from "@next/env";
 import { Connection, PublicKey } from "@solana/web3.js";
 import { FEE_WALLET, WSOL_MINT } from "../lib/config";
@@ -26,13 +28,18 @@ async function main() {
   check(https(site) && new URL(site!).origin === site?.replace(/\/$/, ""), "Public HTTPS site origin in NEXT_PUBLIC_SITE_URL");
   check(https(env.NEXT_PUBLIC_RPC_URL), "Browser RPC configured. Check its allowed domains in your provider dashboard.");
   const rpc = env.RPC_URL;
-  check(https(rpc) && rpc !== env.NEXT_PUBLIC_RPC_URL, "Dedicated HTTPS server RPC_URL");
+  check(https(rpc) && dedicatedRpc(rpc) && (!env.HISTORY_RPC_URL || dedicatedRpc(env.HISTORY_RPC_URL)), "Dedicated HTTPS server RPC_URL");
   check(!!env.RATE_LIMIT_SALT?.trim(), "Rate limit salt configured");
   if (env.ADMIN_WALLETS?.trim()) check((env.ADMIN_SESSION_SECRET?.length ?? 0) >= 32, "Admin session secret configured");
-  const db = env.SUPABASE_URL;
+  check(["vercel", "netlify", "cloudflare", "forwarded"].includes(trustedPlatform()), "Trusted hosting proxy selected");
+  if (process.exitCode) {
+    console.log("Configuration incomplete. Database and provider checks skipped.");
+    return;
+  }
+  const db = env.SUPABASE_URL?.replace(/\/+$/, "");
   const secret = env.SUPABASE_SECRET_KEY;
   if (db && https(db) && secret) {
-    for (const path of ["referrers?select=code,share_bps", "fee_wallet_txs?select=signature", "referral_claims?select=signature"]) {
+    for (const path of ["referrers?select=code,share_bps", "fee_wallet_txs?select=signature", "referral_claims?select=signature", "admin_used_nonces?select=nonce"]) {
       const response = await fetch(db + "/rest/v1/" + path + "&limit=0", {
         method: "HEAD", headers: { apikey: secret, authorization: "Bearer " + secret },
         redirect: "error", signal: AbortSignal.timeout(8000),
@@ -46,7 +53,7 @@ async function main() {
     fetch: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(8000) }),
   });
   let chain = connect("https://api.mainnet-beta.solana.com");
-  if (rpc && https(rpc)) {
+  if (rpc && https(rpc) && dedicatedRpc(rpc)) {
     const configured = connect(rpc);
     const reads = await configured.getSignaturesForAddress(new PublicKey(FEE_WALLET), { limit: 1 }).catch(() => null);
     check(!!reads, "Server RPC can read transaction history directly");
