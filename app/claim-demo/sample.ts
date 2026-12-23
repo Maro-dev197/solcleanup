@@ -120,10 +120,12 @@ function preview(title: string, details: [string, string][], gain: number, signa
 
 export function sampleRecovery(item: Stranded["items"][number]) {
   const { fee, net } = recoveryQuote(item.excess);
-  return preview("Recover stranded SOL", [
-    ["Excess SOL", sol(item.excess)], ["SolCleanup fee · " + FEE_PERCENT_LABEL, sol(fee)],
+  const step = preview("Recover stranded SOL", [
+    ["Excess SOL", sol(item.excess)],
     ["Rent left in account", sol(item.balance - item.excess)], [item.kind, item.address],
   ], Number(net));
+  step.preview.action.feeDetails = [["Stranded SOL · " + FEE_PERCENT_LABEL, sol(fee)]];
+  return step;
 }
 
 function sampleSwap(a: ScannedAccount) {
@@ -136,8 +138,9 @@ function sampleSwap(a: ScannedAccount) {
   const step = preview("Swap " + a.symbol + " for SOL", [
     ["Sell entire balance", units(BigInt(a.amountRaw), a.decimals) + " " + a.symbol],
     ["Sample quote", sol(quote)], ["Minimum swap · 0.5% slippage", sol(minimum)],
-    ["Swap fee · " + SWAP_PERCENT_LABEL, sol(swapFee)], ["Rent returned", sol(a.lamports - rentFee)],
+    ["Rent returned", sol(a.lamports - rentFee)],
   ], Number(gain), 2);
+  step.preview.action.feeDetails = [["Swap fee · " + SWAP_PERCENT_LABEL, sol(swapFee)], ["Rent fee · " + FEE_PERCENT_LABEL, sol(rentFee)]];
   // The shared preview and receipt identify swap quotes by their validity window.
   step.preview.action.expires = Number.MAX_SAFE_INTEGER;
   step.preview.action.minimumGain = gain;

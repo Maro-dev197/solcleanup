@@ -6,13 +6,13 @@ const styles: Record<AccountStatus, { label: string; dot: string; text: string }
   protected: { label: "Protected", dot: "bg-low", text: "text-mid" },
 };
 
-/** Burnable tokens read "Burn" whatever kept them out of the default; only accounts nobody can close read "Can't close". */
-export function StatusBadge({ status, frozen = false, closable = true }: { status: AccountStatus; frozen?: boolean; closable?: boolean }) {
+/** Protected rows can be manual closes, explicit burns or locked accounts. */
+export function StatusBadge({ status, frozen, closable, burn }: { status: AccountStatus; frozen: boolean; closable: boolean; burn: boolean }) {
   const s = frozen
     ? { label: "Frozen", dot: "bg-frozen", text: "text-frozen" }
     : status === "protected"
       ? closable
-        ? styles.dust
+        ? burn ? styles.dust : { ...styles.empty, label: "Close" }
         : { label: "Can't close", dot: "bg-low", text: "text-mid" }
       : styles[status];
   return (

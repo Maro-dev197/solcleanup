@@ -13,6 +13,21 @@ process.env.NEXT_PUBLIC_RPC_URL = browser;
 process.env.RPC_URL = browser;
 delete process.env.SUPABASE_URL;
 
+test("the RPC client assigns unique IDs to batched transaction reads", async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls++;
+    const batch = JSON.parse(String(init.body));
+    assert.equal(batch.length, 2);
+    assert.equal(batch[0].method, "getTransaction");
+    assert.equal(batch[1].method, "getTransaction");
+    assert.ok(batch[0].id && batch[1].id && batch[0].id !== batch[1].id);
+    return Response.json(batch.map(({ id }: { id: string }) => ({ id, jsonrpc: "2.0", result: null })));
+  });
+  assert.deepEqual(await historyConnection(true).getParsedTransactions(["tx1", "tx2"]), [null, null]);
+  assert.equal(calls, 1);
+});
+
 test("a duplicate browser key is never used for server reads", async (t) => {
   const urls: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {

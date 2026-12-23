@@ -11,6 +11,8 @@ import { Button } from "@/components/ui/Button";
 import { formatAmount, formatSol, formatUsd, plural, shortAddress } from "@/lib/format";
 import type { CloseState } from "@/hooks/useClose";
 import { BurnConfirm } from "./BurnConfirm";
+import { ReviewScreen, ServiceFeeNotice } from "./ReviewScreen";
+import { FEE_PERCENT_LABEL } from "@/lib/config";
 import { ExecutingCard } from "./ExecutingCard";
 import { NetworkFeeLimit } from "@/components/scan/NetworkFeeReview";
 import type { Plan } from "@/lib/close";
@@ -77,15 +79,17 @@ export function CloseFlow({ state, owner, solPriceUsd, onConfirm, onCancel, onDe
         )}
       </Modal>
 
-      <Modal open={state.status === "review"} onClose={onCancel} title="Burn tokens?" bare>
+      <ReviewScreen open={state.status === "review"} onClose={onCancel} title="Burn tokens?" bare>
         {state.status === "review" && <BurnConfirm accounts={state.plan.ready.flatMap((batch) => batch.accounts)}
           onConfirm={() => onConfirm(state.plan)} onCancel={onCancel}
           summary={<>
             Estimated return <span className="font-mono text-accent-ink tnum">{formatSol(state.plan.totals.netLamports, 9)} SOL</span>
-            {state.plan.totals.feeLamports > 0 && <p>SolCleanup fee {formatSol(state.plan.totals.feeLamports, 9)} SOL</p>}
+            {state.plan.totals.feeLamports > 0 && <ServiceFeeNotice rows={[
+              ["Rent recovery · " + FEE_PERCENT_LABEL, formatSol(state.plan.totals.feeLamports, 9) + " SOL"],
+            ]} />}
             <NetworkFeeLimit estimate={state.plan.totals.networkFeeLamports} />
           </>} />}
-      </Modal>
+      </ReviewScreen>
 
       <Modal open={state.status === "executing"} title="Claiming your SOL" dismissible={false} bare>
         {state.status === "executing" && <ExecutingCard progress={state.progress} plan={state.plan} feeReview={feeReview} />}

@@ -13,7 +13,8 @@
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { useReducedMotion } from "framer-motion";
+import { motion } from "framer-motion";
+import { useReducedMotion } from "./useReducedMotion";
 import {
   CU_PADDING_FLAT,
   CU_PADDING_PER_CLOSE,
@@ -21,6 +22,7 @@ import {
   FEE_BPS,
   FEE_PERCENT_LABEL,
   FEE_WALLET,
+  GASLESS_FEE_PERCENT_LABEL,
   LAMPORTS_PER_SIGNATURE,
   MAX_CLOSES_PER_TX,
   PRIORITY_FEE_MAX,
@@ -33,9 +35,11 @@ import {
   VALUE_THRESHOLD_USD,
   solscanAccount,
 } from "@/lib/config";
-import { swapRule } from "@/lib/cleanup";
+import { gaslessQuote, swapRule } from "@/lib/cleanup";
+import { plural } from "@/lib/format";
 import { recoveryQuote } from "@/lib/excess";
 import { ApprovalFlow } from "./ApprovalFlow";
+import { GaslessExample } from "./GaslessExample";
 import { LEGACY_TOKEN_ACCOUNT_RENT } from "@/lib/content/rent";
 import { ApprovalSheet, Marker, type SectionId, type SheetRow } from "./ApprovalSheet";
 
@@ -56,14 +60,16 @@ const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 
 const SECTIONS: { id: SectionId; n: number; title: string }[] = [
   { id: "read", n: 1, title: "What the scan reads" },
-  { id: "close", n: 2, title: "What gets selected" },
-  { id: "rewards", n: 3, title: "Rewards Finder" },
-  { id: "stranded", n: 4, title: "Stranded SOL" },
-  { id: "sweep", n: 5, title: "Sweep & Swap" },
-  { id: "checks", n: 6, title: "One approval for multiple transactions" },
-  { id: "anatomy", n: 7, title: "Inside an account closure" },
-  { id: "fees", n: 8, title: "Service and network fees" },
-  { id: "privacy", n: 9, title: "Privacy and share cards" },
+  { id: "close", n: 2, title: "Selecting accounts and using the slider" },
+  { id: "gasless", n: 3, title: "Gasless cleanup with zero SOL" },
+  { id: "assets", n: 4, title: "OpenOrders, Core NFTs and .sol domains" },
+  { id: "rewards", n: 5, title: "Rewards Finder" },
+  { id: "stranded", n: 6, title: "Stranded SOL" },
+  { id: "sweep", n: 7, title: "Sweep & Swap" },
+  { id: "checks", n: 8, title: "One approval for multiple transactions" },
+  { id: "anatomy", n: 9, title: "Inside an account closure" },
+  { id: "fees", n: 10, title: "Service and network fees" },
+  { id: "privacy", n: 11, title: "Privacy and share cards" },
 ];
 
 /** The sheet's lines for `count` closed accounts: the opening builds them up live. */
@@ -77,10 +83,10 @@ const figures = (count: number) => {
 const rowsFor = (count: number): SheetRow[] => [
   { id: "close", section: "close", also: ["anatomy"], n: 2, label: `Close account × ${count}`, value: "→ your wallet" },
   { id: "burn", section: "close", also: ["anatomy"], n: 2, label: "Burn", value: "only tokens you pick" },
-  { id: "sim", section: "checks", n: 6, label: "Simulation", value: "no errors" },
-  { id: "budget", section: "anatomy", n: 7, label: "Compute budget", value: "2 instructions" },
-  { id: "fee", section: "fees", also: ["anatomy"], n: 8, label: `Transfer ${sol(figures(count).fee)} SOL`, value: `→ ${short(FEE_WALLET)}`, mono: true },
-  { id: "network", section: "fees", n: 8, label: "Network fee", value: `${sol(figures(count).network, 6)} SOL`, mono: true },
+  { id: "sim", section: "checks", n: 8, label: "Simulation", value: "no errors" },
+  { id: "budget", section: "anatomy", n: 9, label: "Compute budget", value: "2 instructions" },
+  { id: "fee", section: "fees", also: ["anatomy"], n: 10, label: `Transfer ${sol(figures(count).fee)} SOL`, value: `→ ${short(FEE_WALLET)}`, mono: true },
+  { id: "network", section: "fees", n: 10, label: "Network fee", value: `${sol(figures(count).network, 6)} SOL`, mono: true },
 ];
 
 /* ---------- scroll spy ---------- */
@@ -273,11 +279,18 @@ function OnYourWallet({ label, value, mono = false }: { label: string; value: st
 
 function Section({ id, children, wallet }: { id: SectionId; children: ReactNode; wallet: { label: string; value: string; mono?: boolean } }) {
   const s = SECTIONS.find((x) => x.id === id)!;
+  const reduce = useReducedMotion();
   return (
     <section id={id} aria-labelledby={`${id}-title`} className="scroll-mt-28 pt-20 first:pt-0">
       <h2 id={`${id}-title`} className="heading flex items-start gap-3 text-[26px] font-medium text-hi md:gap-4 md:text-32">
-        <Marker n={s.n} className="mt-[3px] size-7 text-12 md:mt-[7px]" />
-        <span className="text-balance">{s.title}</span>
+        <motion.span className="mt-[3px] flex shrink-0 md:mt-[7px]" initial={false}
+          whileInView={reduce ? undefined : { scale: [0.8, 1.12, 1], rotate: [-16, 5, 0] }}
+          viewport={{ once: true }} transition={{ duration: 0.52 }}>
+          <Marker n={s.n} className="size-7 text-12" />
+        </motion.span>
+        <motion.span className="text-balance" initial={false}
+          whileInView={reduce ? undefined : { x: [12, 0], opacity: [0.6, 1] }}
+          viewport={{ once: true }} transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}>{s.title}</motion.span>
       </h2>
       <OnYourWallet {...wallet} />
       <div className="mt-6 space-y-4 text-16 leading-7 text-mid [&_p]:max-w-[68ch]">{children}</div>
@@ -289,8 +302,9 @@ const Code = ({ children }: { children: ReactNode }) => <code className="break-a
 
 /* ---------- page ---------- */
 
-export function DocsView() {
+export function DocsView({ maxSponsored }: { maxSponsored: number }) {
   const active = useActiveSection();
+  const [sponsoredCount, setSponsoredCount] = useState(Math.min(4, maxSponsored));
   const reduce = useReducedMotion();
 
   const stage = useRef<HTMLDivElement>(null);
@@ -359,7 +373,7 @@ export function DocsView() {
             <div>
               <h1 className="display max-w-[11ch] text-48 font-medium text-hi md:text-72 xl:max-w-none xl:text-[60px]">Everything your wallet will show you.</h1>
               <p className="mt-6 max-w-[46ch] text-20 leading-8 text-mid">
-                Follow an example rent refund, then see how to claim rewards, recover stranded SOL and swap small balances in one wallet request.
+                Follow a rent refund from scan to approval. See what you can close, which assets stay protected and when SolCleanup can cover the network fee.
               </p>
               {/* Phones and tablets: the sheet sits here, once, before the contents. */}
               <div className="mt-8 max-w-[420px] lg:hidden">
@@ -403,7 +417,7 @@ export function DocsView() {
               <button
                 type="button"
                 onClick={() => setRun((r) => r + 1)}
-                className="mt-3 inline-flex items-center gap-1.5 rounded-lg px-1 py-1 text-12 text-meta transition-colors hover:text-hi"
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg px-1 py-1 text-12 text-meta transition-colors hover:text-hi motion-reduce:hidden"
               >
                 <RotateCcw size={12} strokeWidth={1.75} aria-hidden /> Replay
               </button>
@@ -413,7 +427,7 @@ export function DocsView() {
           <main id="main" className="mt-24 lg:mt-16">
             <Section id="read" wallet={{ label: "Balance change", value: `+${sol(EX_NET)} SOL` , mono: true }}>
               <p>
-                Paste a public address into Scan. You can check a wallet without connecting or signing.
+                Paste a public address into <Link href="/check" className="text-accent-ink hover:underline">Scan</Link>. You can check a wallet without connecting or signing.
                 SolCleanup reads accounts under both token programs, checks their mints and looks for rewards and stranded SOL.
                 The example here shows only the refund from closing {EX_COUNT} empty accounts.
               </p>
@@ -432,14 +446,20 @@ export function DocsView() {
               </p>
               <p>
                 For example, a USDC payout contributes to the SOL estimate, but arrives as USDC. Wrapped SOL stays wrapped.
-                The estimate excludes optional sales and burns.
+                The estimate excludes optional sales, burns and <a href="#assets" className="text-accent-ink hover:underline">OpenOrders deposits</a>.
               </p>
             </Section>
 
             <Section id="close" wallet={{ label: `Close account × ${EX_COUNT}`, value: "→ your wallet" }}>
               <p>
-                Connect the same wallet in App. Open Ready to see eligible empty accounts and rewards selected together.
-                Uncheck any item to leave it out. Accounts needed to receive rewards stay open.
+                Connect the same wallet in <Link href="/app" className="text-accent-ink hover:underline">App</Link>.
+                Check the selected rows under <strong className="font-medium text-hi">All</strong> and untick anything you want to keep.
+                Accounts needed to receive rewards stay open.
+              </p>
+              <p>
+                If an empty hSOL account shows <strong className="font-medium text-hi">Close</strong>, select it by hand.
+                The slider works even when Empty and Burn both show zero. Closing that account returns its rent without
+                burning any hSOL. An account that still holds hSOL stays locked.
               </p>
               <Table
                 head={["Selection", "What happens"]}
@@ -447,11 +467,53 @@ export function DocsView() {
                   ["Empty account", "Closing it returns the SOL it holds. The balance varies with the account’s size and when it opened."],
                   ["Reward", "Collect the payout in its original currency. An empty Pump.fun or PumpSwap rewards account can also return rent."],
                   ["Swap to SOL", "Selecting an eligible balance in Burn sends it to swap review. You can also choose it in Sweep & Swap."],
-                  ["Burn", "Review the name and amount before confirming a permanent burn. A compressed NFT has no individual token account rent."],
-                  ["Protected", `Balances worth $${VALUE_THRESHOLD_USD} or more, unknown prices, NFTs, LP tokens and liquid staking tokens require individual attention. An unknown price can still mean real value.`],
+                  ["Burn", "Check the asset and amount before confirming. Burning is permanent. A compressed NFT (cNFT) returns no rent and still costs a network fee."],
+                  ["Manual selection", `SolCleanup skips NFTs, unpriced balances and balances worth $${VALUE_THRESHOLD_USD} or more by default. An unpriced token can still have value.`],
+                  ["Protected", "SolCleanup blocks burns and swaps for recognized liquidity pool and liquid staking balances. It also protects identified DeFi position NFTs."],
                   ["Unavailable", "Frozen accounts, unverifiable mints, confidential balances, another wallet’s close authority or a wrapped SOL balance can prevent closure."],
                 ]}
               />
+              <p>
+                To review a single NFT or cNFT, clear the selection, open its tab and tick the item.
+                Drag the slider to the end or focus it and press Enter or Space. Review the burn warning before you approve.
+                If the slider is disabled, check the message beside it for network fees or swap requirements.
+              </p>
+            </Section>
+
+            <Section id="gasless" wallet={{ label: "Your network fee", value: "0 SOL" }}>
+              <p>
+                If your wallet has little or no SOL, look for <strong className="font-medium text-hi">Gasless cleanup</strong> in App.
+                When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible empty token accounts.
+                The gasless fee is <strong className="font-medium text-hi">{GASLESS_FEE_PERCENT_LABEL} of recovered rent</strong>.
+                It replaces the standard {FEE_PERCENT_LABEL} fee.
+              </p>
+              <GaslessExample count={sponsoredCount} limit={maxSponsored} onChange={setSponsoredCount} />
+              <ol className="list-decimal space-y-2 pl-5 marker:text-accent-ink">
+                <li>Use the card’s selection button if it appears. It replaces your selection with eligible empty accounts only.</li>
+                <li>Slide to review gasless cleanup. Check the addresses and net SOL. Choose “View fee breakdown in Docs” to see the charge before signing.</li>
+                <li>After confirmation, rescan to review other actions. Rewards, swaps, burns and OpenOrders closures require a separate transaction.</li>
+              </ol>
+            </Section>
+
+            <Section id="assets" wallet={{ label: "OpenOrders or Core NFT", value: "One item per review" }}>
+              <p>
+                Open <strong className="font-medium text-hi">Open orders, Core NFTs &amp; domains</strong> in Scan or App.
+                Scan is read-only. In App, use the review button beside an eligible item. These actions have their own review
+                and stay separate from the table slider.
+              </p>
+              <Table
+                head={["Asset", "What to check"]}
+                rows={[
+                  ["OpenOrders", "Check the market and account address for OpenBook v1, OpenBook v2 or Serum v3. Orders, unsettled funds or rebates block closure. Choose Review close to see the estimated refund after fees."],
+                  ["Metaplex Core NFT", "Check the asset address and collection before choosing Review burn. A burn permanently destroys the NFT and may return only part of its deposit. SolCleanup blocks the burn if it detects activity or holdings tied to the NFT’s signer or cannot verify them."],
+                  [".sol domains", "Choose Show domains to check direct Solana Name Service (SNS) registrations. Domains are view-only and excluded from cleanup."],
+                ]}
+              />
+              <p>
+                The SOL held in an account can differ from what you’ll receive. SolCleanup simulates each close or burn
+                and checks for a positive return after the {FEE_PERCENT_LABEL} rent fee and network costs.
+                If a source couldn’t load, choose <strong className="font-medium text-hi">Retry</strong> in this panel.
+              </p>
             </Section>
 
             <Section id="rewards" wallet={{ label: "Reward payout", value: "SOL or tokens" }}>
@@ -471,7 +533,10 @@ export function DocsView() {
                 ]}
               />
               <p>
-                A partial result means a check could not finish. Try scanning again if a protocol is unavailable.
+                If a reward check is incomplete, Scan names the affected source. Choose <strong className="font-medium text-hi">Retry scan</strong> to check it again.
+                For some Pump.fun accounts, SolCleanup uses an unsigned simulation to verify the SOL cashback while keeping the rent reserve protected.
+              </p>
+              <p>
                 Shared creator fees, fees assigned to another wallet and off-chain airdrops are outside these checks.
               </p>
               <p>
@@ -555,7 +620,7 @@ export function DocsView() {
                   ["Token-2022", "harvestWithheldTokensToMint", "Moves any withheld transfer fees to the mint before closing."],
                   ["Token", "closeAccount", "Closes your account and returns rent to your wallet."],
                   ["Pump.fun or PumpSwap", "close_user_volume_accumulator", "Closes an empty rewards account."],
-                  ["System", "transfer", `Transfers ${FEE_PERCENT_LABEL} of recovered rent to the fee wallet.`],
+                  ["System", "transfer", `Transfers ${FEE_PERCENT_LABEL} of recovered rent for standard cleanup or ${GASLESS_FEE_PERCENT_LABEL} for gasless cleanup.`],
                 ]}
               />
               <p>Within one transaction, the instructions succeed together or their changes roll back.</p>
@@ -565,7 +630,7 @@ export function DocsView() {
               <p>
                 SolCleanup takes {FEE_PERCENT_LABEL} of each reviewed reward, including cashback, trading fees, creator fees
                 and farm incentives. The fee is paid in the same asset and rounded down to its smallest unit.
-                The review shows the fee before you sign. Inactive stake withdrawals are exempt.
+                Select “View fee breakdown in Docs” during reward review to see each charge before signing. Inactive stake withdrawals are exempt.
               </p>
               <p>
                 If SolCleanup cannot receive a token yet, the affected claim is paused. Other claims remain available.
@@ -578,7 +643,9 @@ export function DocsView() {
                 Excess returned by closing an account carries no additional recovery fee.
               </p>
               <p>
-                The rent fee is {FEE_PERCENT_LABEL} of the rent returned, rounded down to the lamport. Here’s the calculation
+                Standard cleanup costs {FEE_PERCENT_LABEL} of recovered rent plus network fees. With{" "}
+                <a href="#gasless" className="text-accent-ink hover:underline">gasless cleanup</a>, you pay {GASLESS_FEE_PERCENT_LABEL} of recovered rent
+                and SolCleanup covers the network fee. Both rates round down to the lamport. Here’s the standard calculation
                 for the {EX_COUNT} empty accounts in the example.
               </p>
               <div className="mt-6 rounded-2xl border border-line bg-raised p-5 font-mono text-14 leading-7 text-hi">
@@ -656,7 +723,8 @@ export function DocsView() {
         {/* ---- Right: the sheet, beside the reading column all the way down ---- */}
         <aside aria-label="Example wallet approval" className="hidden lg:block">
           <div ref={sheet} className="sticky top-28">
-            <Sheet active={active} count={landed} arrivals={landed} flash={done && active === null ? ["close", "fee"] : landed > 0 && !done ? ["close"] : []} />
+            <Sheet active={active} count={landed} arrivals={landed} sponsoredCount={active === "gasless" ? sponsoredCount : undefined}
+              flash={done && active === null ? ["close", "fee"] : landed > 0 && !done ? ["close"] : []} />
           </div>
         </aside>
       </div>
@@ -667,23 +735,31 @@ export function DocsView() {
 function Sheet({
   active,
   count,
+  sponsoredCount,
   arrivals,
   countUp = true,
   flash,
 }: {
   active: SectionId | null;
   count: number;
+  sponsoredCount?: number;
   arrivals?: number;
   countUp?: boolean;
   flash?: string[];
 }) {
+  const sponsored = sponsoredCount && gaslessQuote(sponsoredCount * EX_RENT_EACH);
   return (
     <ApprovalSheet
-      title={`Close ${EX_COUNT} token accounts`}
-      balanceLamports={figures(count).net}
-      arrivals={arrivals}
+      title={sponsoredCount ? `Gasless · ${plural(sponsoredCount, "account")}` : `Close ${EX_COUNT} token accounts`}
+      balanceLamports={sponsored ? sponsored.net : figures(count).net}
+      arrivals={sponsoredCount ?? arrivals}
       countUp={countUp}
-      rows={rowsFor(count)}
+      rows={sponsored ? [
+        { id: "close", section: "close", n: 2, label: `Close account × ${sponsoredCount}`, value: "→ your wallet" },
+        { id: "fee", section: "gasless", n: 3, label: `Gasless fee · ${GASLESS_FEE_PERCENT_LABEL}`, value: `${sol(sponsored.fee, 9)} SOL`, mono: true },
+        { id: "network", section: "gasless", n: 3, label: "Your network fee", value: "0 SOL", mono: true },
+        { id: "sim", section: "checks", n: 8, label: "Simulation", value: "no errors" },
+      ] : rowsFor(count)}
       active={active}
       flash={flash}
       footer={
@@ -691,7 +767,7 @@ function Sheet({
           href="#privacy"
           className={`flex items-center gap-2.5 rounded-xl px-2 py-2 text-12 transition-colors ${active === "privacy" ? "bg-[rgb(100_149_237/0.08)] text-hi" : "text-meta hover:text-hi"}`}
         >
-          <Marker n={9} on={active === "privacy"} />
+          <Marker n={11} on={active === "privacy"} />
           Signed in your wallet. Your keys never leave it.
         </a>
       }

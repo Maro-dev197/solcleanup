@@ -10,13 +10,13 @@ import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, ChevronLeft, ChevronRight, Layers, ListChecks, RotateCw, Wallet, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useScan, type ScanState } from "@/hooks/useScan";
-import { eligible, estimatedSwapProceeds, splitCleanup, swapRule } from "@/lib/cleanup";
+import { eligible, estimatedSwapProceeds, gaslessQuote, splitCleanup, swapRule } from "@/lib/cleanup";
 import { swapJobs } from "@/lib/discover/sweep";
 import { rewardJobs, selectedJobs, type Job } from "@/lib/discover/review";
 import { refundable, rentResult, type Source } from "@/lib/discover";
 import { type Balance } from "@/lib/discover/balances";
 import { balanceAmounts, netRewards, rewardTotals } from "@/lib/discover/totals";
-import { defaultSelection, protectDestinations, rewardRows, rewardUsd, rowKey, type TableRow, type RewardRow } from "@/lib/discover/selection";
+import { defaultSelection, hasTableActions, protectDestinations, rewardRows, rewardUsd, rowKey, type TableRow, type RewardRow } from "@/lib/discover/selection";
 import { fetchPrices } from "@/lib/market";
 import { PUMP_AMM_PROGRAM_ID } from "@/lib/pump";
 import { sol } from "@/lib/discover/transaction";
@@ -25,6 +25,8 @@ import { Review } from "@/components/scan/Review";
 import type { Stranded } from "@/lib/excess";
 import { buildRecovery } from "@/lib/discover/stranded";
 import { setupRewardAccounts } from "@/lib/discover/rewardFees";
+import { ExtraAssets } from "./ExtraAssets";
+import { buildAssetAction } from "@/lib/discover/extraAssets";
 import { RecoveryPanel } from "@/components/scan/Stranded";
 import { Sweep } from "@/components/scan/Sweep";
 import { TokenLogo } from "@/components/ui/TokenLogo";
@@ -32,7 +34,7 @@ import { ArrowRightLeft, ChevronDown } from "lucide-react";
 import { useClose } from "@/hooks/useClose";
 import { computeTotals, parseAddress, type ScannedAccount } from "@/lib/scan";
 import { makeBatches } from "@/lib/close";
-import { FEE_PERCENT_LABEL, FEE_WALLET, GROUP_SWAP_MIN_USD, LAMPORTS_PER_SIGNATURE, PAGE_SIZE, SWAP_LIMIT, SWAP_MIN_USD, WSOL_MINT } from "@/lib/config";
+import { FEE_WALLET, GROUP_SWAP_MIN_USD, LAMPORTS_PER_SIGNATURE, PAGE_SIZE, SWAP_LIMIT, SWAP_MIN_USD, WSOL_MINT } from "@/lib/config";
 import { formatSol, formatUsd, plural, shortAddress } from "@/lib/format";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { Button } from "@/components/ui/Button";
@@ -64,6 +66,9 @@ function StatCard({ icon: Icon, label, children, foot, hero = false }: { icon: L
 }
 import { ScanProgress } from "./ScanProgress";
 import { AccountTable, type Sort, type SortKey } from "./AccountTable";
+import { GaslessReview } from "./GaslessReview";
+import { LOW_BALANCE, MAX_SPONSORED, sponsorable } from "@/lib/gasless";
+import { claimMethods } from "@/lib/walletBatch";
 import { CloseFlow } from "./CloseFlow";
 import { ClaimResultView, ResultView } from "./ResultView";
 import type { ClaimReceipt } from "@/lib/discover/receipts";
@@ -140,7 +145,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const canSign = !demo && !readOnly && !!wallet.publicKey?.equals(publicKey);
   const [initialSource] = useState(() => sample || typeof window === "undefined" ? "" :
     parseAddress(new URLSearchParams(window.location.search).get("stranded") ?? "")?.toBase58() ?? "");
-  const [panel, setPanel] = useState<"rewards" | "sweep" | "stranded" | null>(initialSource ? "stranded" : null);
+  const [panel, setPanel] = useState<"rewards" | "sweep" | "stranded" | "assets" | null>(initialSource ? "stranded" : null);
   useEffect(() => {
     if (sample && new URLSearchParams(window.location.search).get("panel") === "sweep") setPanel("sweep");
   }, [sample]);
@@ -155,6 +160,8 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>({ key: "status", dir: "asc" });
   const [page, setPage] = useState(0);
+  const [sponsor, setSponsor] = useState<PublicKey | null>(null);
+  const [gasless, setGasless] = useState<ScannedAccount[] | null>(null);
   const [balance, setBalance] = useState<number | null>(null);
 
   const result = scanState.status === "done" ? scanState.result : null;
@@ -165,8 +172,6 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const chosenItems = netRewards(chosen.flatMap((r) => r.items));
   const chosenAmounts = balanceAmounts(chosenItems);
   const accounts = useMemo(() => protectDestinations(publicKey, scanned, chosen, rewards), [publicKey, scanned, chosen, rewards]);
-  // The standalone rent button must never claim an unselected reward.
-  const rent = useMemo(() => rentResult(accounts.filter((a) => !a.pump?.cashbackLamports)), [accounts]);
   const pumpRent: Partial<Record<Source, string>> = {};
   for (const a of refundable(accounts)) {
     if (a.kind === "pump") pumpRent[a.programId === PUMP_AMM_PROGRAM_ID ? "swap" : "pump"] = sol(a.lamports);
@@ -205,16 +210,26 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
 
   // Wallet SOL balance, for the "insufficient SOL for network fees" state.
   useEffect(() => {
+    setBalance(null);
+    setSponsor(null);
     if (sample || !publicKey || !result) return;
     let live = true;
     connection
       .getBalance(publicKey, "confirmed")
-      .then((b) => live && setBalance(b))
+      .then(async (b) => {
+        if (!live) return;
+        setBalance(b);
+        const address = process.env.NEXT_PUBLIC_SPONSOR_ADDRESS;
+        if (!canSign || b >= LOW_BALANCE || !address) return;
+        const res = await fetch("/api/gasless", { cache: "no-store", signal: AbortSignal.timeout(5000) }).catch(() => null);
+        const data = res?.ok ? await res.json().catch(() => null) : null;
+        if (live && data?.sponsor === address) setSponsor(parseAddress(address));
+      })
       .catch(() => live && setBalance(null));
     return () => {
       live = false;
     };
-  }, [connection, publicKey, result, sample]);
+  }, [connection, publicKey, result, sample, canSign]);
 
   const filtered = useMemo(() => {
     const rows: TableRow[] = accounts.filter((a) => matches(a, filter));
@@ -252,12 +267,27 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const tokenRewards = balanceAmounts(chosenItems.filter((item) => item.mint));
   const sharedClaim = closes.some((a) => a.pump?.cashbackLamports);
   const minNetworkFee = (batchCount + chosen.length - Number(sharedClaim)) * LAMPORTS_PER_SIGNATURE;
-  const estimatedSol = demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
+  const signing = claimMethods(wallet.wallet?.adapter, wallet);
+  const offerGasless = !!sponsor && canSign && balance !== null && balance < LOW_BALANCE &&
+    !!(signing.signTransaction || signing.signAllTransactions);
+  const eligibleEmpty = offerGasless ? accounts.filter(sponsorable).sort((a, b) => b.lamports - a.lamports).slice(0, MAX_SPONSORED) : [];
+  // Keep the standalone Refundable rent amount in sync with its actual batch.
+  const rent = rentResult(offerGasless ? eligibleEmpty : accounts.filter(a => !a.pump?.cashbackLamports));
+  const gaslessReady = offerGasless && !chosen.length && selectedAccounts.length > 0 &&
+    selectedAccounts.length <= MAX_SPONSORED && selectedAccounts.every(sponsorable);
+  const estimatedSol = gaslessReady ? gaslessQuote(selection.reclaimableLamports).net : demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
+  const hasActions = hasTableActions(accounts, claims);
   const hasSelection = selection.closable + chosen.length > 0;
+  const slideLabel = !hasSelection ? "Select accounts to claim"
+    : gaslessReady ? "Slide to review gasless cleanup"
+    : demo ? `Slide to claim ${formatSol(estimatedSol)} SOL`
+    : selection.burns || chosen.length || (swapCount && closes.length) ? "Slide to review selection"
+    : swapCount ? `Slide to review ${plural(swapCount, "swap")}`
+    : `Slide to claim ${formatSol(estimatedSol)} SOL`;
   const rewardsOnly = !demo && chosen.length > 0 && selection.closable === 0;
   const separateAmounts = rewardsOnly ? chosenAmounts : tokenRewards;
   const chosenValue = rewardUsd(chosenItems, prices);
-  const insufficientSol = balance !== null && hasSelection && balance < LAMPORTS_PER_SIGNATURE * 2;
+  const insufficientSol = balance !== null && hasSelection && balance < LOW_BALANCE && !gaslessReady;
 
   const toggle = useCallback((address: string) => {
     setSelected((prev) => {
@@ -285,11 +315,12 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
 
   const onSort = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "token" ? "asc" : "desc" }));
 
-  const busy = !!demo?.busy || !!review || (close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error");
+  const busy = !!gasless || !!demo?.busy || !!review || (close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error");
   function reviewSelected() {
     if (!result || busy || !hasSelection || insufficientSol || overLimit) return;
     if (demo) return demo.onSlide(closes, swaps, chosen);
     if (!canSign) return;
+    if (gaslessReady) return setGasless(selectedAccounts);
     if (!chosen.length && !swaps.length) return void close.prepare(closes);
     const jobs = [...selectedJobs(connection, publicKey, result, chosen, closes, true),
       ...swapJobs(connection, publicKey, swaps, result.solPriceUsd)];
@@ -302,6 +333,10 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
       return demo.onReward(source);
     }
     if (!canSign || !result || busy) return;
+    if (source === "rent" && offerGasless) {
+      if (eligibleEmpty.length) setGasless(eligibleEmpty);
+      return;
+    }
     const jobs = rewardJobs(connection, publicKey, source, items, { ...result, accounts });
     if (jobs.length) setReview({ jobs });
   }
@@ -438,6 +473,22 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             </StatCard>
           </section>
 
+          {eligibleEmpty.length > 0 && (
+            <section aria-label="Gasless cleanup" className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent/30 bg-raised p-5">
+              <div className="min-w-0 flex-1 basis-64">
+                <h2 className="text-16 font-medium text-hi">Gasless cleanup</h2>
+                <p className="mt-1 text-14 text-mid">SolCleanup pays the network fee for up to {MAX_SPONSORED} eligible empty accounts.
+                  The service fee comes out of recovered rent. Rescan afterwards to use your SOL for other actions.</p>
+              </div>
+              {!gaslessReady && <Button disabled={busy} onClick={() => {
+                setSelected(new Set(eligibleEmpty.map(a => a.address)));
+                setFilter("empty");
+                setPage(0);
+                setPanel(null);
+              }}>Select only {plural(eligibleEmpty.length, "empty account")}</Button>}
+            </section>
+          )}
+
           <section aria-label="Wallet actions" className="mt-5 overflow-hidden rounded-2xl border border-line bg-raised">
             <div className="grid divide-y divide-line md:grid-cols-2 md:divide-x md:divide-y-0">
               <button type="button" aria-expanded={panel === "rewards"} aria-controls="wallet-rewards" disabled={busy}
@@ -470,7 +521,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             </div>
             <div id="wallet-rewards" hidden={panel !== "rewards"} className="border-t border-line px-5 sm:px-6">
               <div className="flex flex-wrap items-center justify-between gap-3 py-4">
-                <p className="text-14 text-mid">{demo ? "Sample payouts are shown in SOL. " : partial ? "Some checks were incomplete. " : ""}Rewards below are before the {FEE_PERCENT_LABEL} fee. Your selection shows the net payout.</p>
+                <p className="text-14 text-mid">{demo ? "Sample payouts are shown in SOL. " : partial ? "Some checks were incomplete. " : ""}Rewards below are before fees. Your selection shows the estimated net payout.</p>
                 {chosen.length > 0 && (canSign || demo) && <Button variant="primary" disabled={busy || insufficientSol || overLimit}
                   onClick={reviewSelected}>Review selection</Button>}
               </div>
@@ -502,16 +553,24 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
               }} />
           )}
 
+          {!demo && result.owner === owner && <ExtraAssets key={owner + result.scannedAt} owner={owner}
+            open={panel === "assets"} toggle={() => setPanel(panel === "assets" ? null : "assets")}
+            busy={busy} canSign={canSign} review={asset => {
+              if (!canSign || busy || result.owner !== owner) return;
+              setReview({ jobs: [{ label: asset.market ? "Close OpenOrders" : "Burn one Core NFT",
+                build: () => buildAssetAction(connection, publicKey, asset) }] });
+            }} />}
+
           {/* Empty-state messaging */}
           {!panel && !result.stranded?.items.length && !claims.length && accounts.length === 0 && (
             <div className="mt-8 rounded-2xl border border-line bg-raised p-8 text-center">
               <p className="text-16 text-hi">This wallet has no token accounts</p>
-              <p className="mt-2 text-14 text-mid">There's nothing locked in rent here. Every SPL and Token-2022 account was checked.</p>
+              <p className="mt-2 text-14 text-mid">The SPL and Token-2022 scan found no accounts. Other assets are listed separately.</p>
             </div>
           )}
-          {!panel && !result.stranded?.items.length && !claims.length && accounts.length > 0 && counts.empty + counts.burn === 0 && (
+          {!panel && !result.stranded?.items.length && accounts.length > 0 && !hasActions && (
             <div className="mt-8 rounded-2xl border border-line bg-raised p-6">
-              <p className="text-16 text-hi">Nothing to reclaim right now</p>
+              <p className="text-16 text-hi">No empty token accounts to close</p>
               <p className="mt-2 max-w-[640px] text-14 text-mid">
                 None of this wallet's {plural(accounts.length, "token account")} are both empty and safe to close. Accounts with a balance, NFTs, LP and staking tokens, and frozen accounts are left alone.
               </p>
@@ -598,7 +657,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
 
       {/* Sticky action bar */}
       <AnimatePresence>
-        {!review && !panel && result && counts.ready + counts.burn > 0 && (
+        {!gasless && !review && !panel && result && hasActions && (
           <motion.div
             initial={{ y: 120, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
@@ -623,15 +682,22 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                   {rewardsOnly ? plural(chosen.length, "claim") : `${chosen.length ? plural(chosen.length, "claim") + " · " : ""}${plural(selection.closable, "account")}`}
                   {swapCount > 0 && <span className="text-accent-ink"> · {plural(swapCount, "swap")} to review</span>}
                   {selection.burns > 0 && <span className="text-warn"> · burns {selection.burns} {selection.burns === 1 ? "token" : "tokens"}</span>}
-                  {insufficientSol && <span className="text-warn"> · add 0.00001 SOL for network fees</span>}
+                  {gaslessReady && <span className="text-accent-ink"> · network fee covered</span>}
+                  {insufficientSol && <span className="text-warn">{eligibleEmpty.length ? " · select empty accounts only for gasless cleanup" : " · add SOL for network fees"}</span>}
                   {demo ? " · Demo" : readOnly && " · read-only preview"}
                 </p>
+                {!demo && !readOnly && selection.feeLamports > 0 && !selection.burns && !swapCount && !chosen.length && !gaslessReady && (
+                  <p className="mt-1 text-12 text-mid">
+                    Service fee included.{" "}
+                    <a href="/docs#fees" target="_blank" rel="noopener noreferrer" className="text-accent-ink underline underline-offset-2">View fees in Docs</a>
+                  </p>
+                )}
               </div>
               <SlideToConfirm
                 className="w-full sm:w-[340px]"
-                label={demo && hasSelection ? `Slide to claim ${formatSol(estimatedSol)} SOL` : chosen.length || (swapCount && closes.length) ? "Slide to review selection" : swapCount ? `Slide to review ${plural(swapCount, "swap")}` : selection.closable === 0 ? "Select accounts to claim" : `Slide to claim ${formatSol(estimatedSol)} SOL`}
+                label={slideLabel}
                 disabled={(!demo && !canSign) || !hasSelection || busy || insufficientSol || overLimit}
-                resetKey={`${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
+                resetKey={`${gaslessReady}-${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
                 onConfirm={reviewSelected}
               />
             </div>
@@ -639,6 +705,17 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
         )}
       </AnimatePresence>
 
+      {gasless && sponsor && canSign && <GaslessReview owner={publicKey} sponsor={sponsor} selection={gasless}
+        onClose={(refresh) => {
+          setGasless(null);
+          if (refresh) rescan();
+        }}
+        onComplete={(receipt) => {
+          setGasless(null);
+          setReceipts([receipt]);
+          window.scrollTo({ top: 0, behavior: "instant" });
+        }}
+      />}
       {review && <Review target={owner} jobs={review.jobs}
         onComplete={(completed) => {
           setReview(null);

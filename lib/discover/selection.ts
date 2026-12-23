@@ -17,6 +17,11 @@ export type RewardRow = {
 export type TableRow = ScannedAccount | RewardRow;
 export const rowKey = (row: TableRow) => row.kind === "reward" ? row.id : row.address;
 
+// Empty and Burn tab counts omit manual-only closes and NFT burns.
+export function hasTableActions(accounts: ScannedAccount[], claims: RewardRow[]) {
+  return claims.length > 0 || accounts.some(a => a.closable);
+}
+
 // One checkbox per atomic claim, even when the instruction pays several assets.
 export function groups(id: Source, items: Balance[]) {
   const grouped = new Map<string, Balance[]>();

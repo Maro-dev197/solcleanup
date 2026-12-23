@@ -11,6 +11,8 @@
  * Referred claims found here are also added to referral_claims, so a
  * referrer's stats don't depend on the claimer's browser reporting them.
  */
+import { cleanupProgram } from "../assetPrograms";
+import { claimOwnerIndex } from "../claimOwner";
 import { Connection, PublicKey, type ConfirmedSignatureInfo, type ParsedInstruction, type ParsedTransactionWithMeta, type PartiallyDecodedInstruction } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@/lib/config";
 import { PUMP_AMM_PROGRAM_ID, PUMP_PROGRAM_ID } from "@/lib/pump";
@@ -58,8 +60,9 @@ export function toRow(signature: string, slot: number, tx: ParsedTransactionWith
     accounts: null,
   };
   if (!tx.meta || tx.meta.err || !tx.blockTime) return base;
-  const payer = tx.transaction.message.accountKeys[0]?.pubkey.toBase58();
-  if (!payer || payer === FEE_WALLET) return base;
+  const ownerIndex = claimOwnerIndex(tx.transaction.message);
+  const claimer = tx.transaction.message.accountKeys[ownerIndex]?.pubkey.toBase58();
+  if (!claimer || claimer === FEE_WALLET) return base;
 
   const ixs = tx.transaction.message.instructions as Ix[];
   let accounts = 0;
@@ -72,12 +75,12 @@ export function toRow(signature: string, slot: number, tx: ParsedTransactionWith
     if (TOKEN_PROGRAMS.has(program)) {
       cleanup = true;
       if ("parsed" in ix && (ix.parsed as { type?: string })?.type === "closeAccount") accounts += 1;
-    } else if (OTHER_CLEANUP.has(program)) {
+    } else if (OTHER_CLEANUP.has(program) || ("data" in ix && cleanupProgram(program, ix.data))) {
       cleanup = true;
       accounts += 1;
     } else if ("parsed" in ix && ix.program === "system") {
       const p = ix.parsed as { type?: string; info?: { source?: string; destination?: string; lamports?: number } };
-      if (p.type !== "transfer" || typeof p.info?.lamports !== "number" || p.info.source !== payer) continue;
+      if (p.type !== "transfer" || typeof p.info?.lamports !== "number" || p.info.source !== claimer) continue;
       if (p.info.destination === FEE_WALLET) fee += p.info.lamports;
       else if (p.info.destination) {
         referral += p.info.lamports;
@@ -89,8 +92,8 @@ export function toRow(signature: string, slot: number, tx: ParsedTransactionWith
   return {
     ...base,
     is_claim: true,
-    wallet: payer,
-    net_lamports: (tx.meta.postBalances[0] ?? 0) - (tx.meta.preBalances[0] ?? 0),
+    wallet: claimer,
+    net_lamports: (tx.meta.postBalances[ownerIndex] ?? 0) - (tx.meta.preBalances[ownerIndex] ?? 0),
     fee_lamports: fee,
     referral_lamports: referral,
     referrer: referral > 0 ? referrer : null,

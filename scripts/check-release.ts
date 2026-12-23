@@ -31,7 +31,13 @@ async function main() {
   check(https(rpc) && dedicatedRpc(rpc) && (!env.HISTORY_RPC_URL || dedicatedRpc(env.HISTORY_RPC_URL)), "Dedicated HTTPS server RPC_URL");
   check(!!env.RATE_LIMIT_SALT?.trim(), "Rate limit salt configured");
   if (env.ADMIN_WALLETS?.trim()) check((env.ADMIN_SESSION_SECRET?.length ?? 0) >= 32, "Admin session secret configured");
-  check(["vercel", "netlify", "cloudflare", "forwarded"].includes(trustedPlatform()), "Trusted hosting proxy selected");
+  if (process.argv.includes("--netlify")) {
+    console.log("Checking a Netlify target locally. Hosted environment settings are not verified.");
+    env.NETLIFY ??= "true";
+    check(trustedPlatform() === "netlify", "Netlify proxy configuration compatible");
+  } else {
+    check(["vercel", "netlify", "cloudflare", "forwarded"].includes(trustedPlatform()), "Trusted hosting proxy selected");
+  }
   if (process.exitCode) {
     console.log("Configuration incomplete. Database and provider checks skipped.");
     return;

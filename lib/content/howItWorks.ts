@@ -1,5 +1,5 @@
 import { swapRule } from "@/lib/cleanup";
-import { FEE_PERCENT_LABEL, SWAP_LIMIT, SWAP_PERCENT_LABEL, VALUE_THRESHOLD_USD } from "@/lib/config";
+import { SWAP_LIMIT, VALUE_THRESHOLD_USD } from "@/lib/config";
 
 export interface HowStep {
   id: string;
@@ -25,10 +25,11 @@ export const HOW_STEPS: HowStep[] = [
     title: "Review",
     text: "Connect the same wallet in App. Ready groups eligible rewards and empty accounts. Uncheck anything you want to keep. You receive rewards in their original tokens and your liquidity stays in place.",
     details: [
-      `SolCleanup takes ${FEE_PERCENT_LABEL} of each reviewed reward in the asset you claim. Check the fee and net amount before signing. Inactive stake withdrawals are exempt.`,
-      `Open Stranded SOL separately as the token owner or mint authority. The account stays open. SolCleanup charges ${FEE_PERCENT_LABEL} of the excess you recover.`,
+      "SolCleanup deducts a service fee from recovered rent. Gasless cleanup uses a different rate and covers network fees.",
+      "Reward fees come out of the asset you claim. Inactive stake withdrawals are exempt.",
+      "The token owner or mint authority can recover Stranded SOL separately. The account stays open and the service fee applies to the recovered excess.",
       `Sweep & Swap also works from Burn. ${swapRule} Choose up to ${SWAP_LIMIT} balances. Try changing the two selections in the example.`,
-      `Each sale uses the full balance and its own Jupiter quote. The swap fee is ${SWAP_PERCENT_LABEL} and the rent fee is ${FEE_PERCENT_LABEL} on the original account. A successful sale also returns that account’s rent.`,
+      "Each sale uses the full balance and its own Jupiter quote. A successful sale returns the original account’s rent. Swap and rent fees apply separately.",
       `A missing or failed route leaves the tokens in your wallet. Balances worth $${VALUE_THRESHOLD_USD} or more, unpriced tokens, NFTs, LP and staking tokens are never picked for you. Burns require confirmation and are permanent.`,
     ],
   },

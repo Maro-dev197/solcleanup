@@ -6,7 +6,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Button, LinkButton } from "@/components/ui/Button";
 import { ConnectButton } from "@/components/ui/ConnectButton";
-import { FEE_PERCENT_LABEL, solscanAccount, TOKEN_PROGRAM_ID } from "@/lib/config";
+import { solscanAccount, TOKEN_PROGRAM_ID } from "@/lib/config";
 import { directAuthority, inspectAddress, type Inspection } from "@/lib/discover/stranded";
 import { ReviewError, sol } from "@/lib/discover/transaction";
 import { excessTotals, recoveryQuote, type Stranded } from "@/lib/excess";
@@ -63,10 +63,7 @@ export function StrandedCard({ item, review, busy }: {
       <dl className="mt-4 divide-y divide-line border-y border-line">
         <Field label="SOL balance" value={sol(item.balance)} />
         <Field label="Rent-exempt minimum" value={sol(item.reserve)} />
-        {quote && <>
-          <Field label={"SolCleanup fee · " + FEE_PERCENT_LABEL} value={sol(quote.fee)} />
-          <Field label="Return before network costs" value={sol(quote.net)} />
-        </>}
+        {quote && <Field label="Return after service fee, before network costs" value={sol(quote.net)} />}
         {item.mint && <Field label="Mint" value={item.mint} />}
         {item.kind !== "Multisig" && <Field label={item.kind === "Mint" ? "Mint authority" : "Token owner"} value={item.authority ?? "Revoked"} />}
         {item.kind === "Mint" && <>
@@ -92,7 +89,7 @@ function Sources({ data, select }: { data: Stranded; select?: (address: string) 
   const { total, included } = excessTotals(data);
   return (
     <>
-      {total > 0n && <p className="mt-2 text-12 text-meta">Amounts show the full excess. Separate recovery costs {FEE_PERCENT_LABEL} of the excess plus network costs.</p>}
+      {total > 0n && <p className="mt-2 text-12 text-meta">Amounts show the full excess before service and network fees.</p>}
       {data.partial && <p className="mt-2 text-12 text-warn">Some rent minimums couldn’t be verified. The total may be incomplete.</p>}
       {select && included > 0n && <p className="mt-2 text-14 text-mid">{sol(included)} is already included in empty account refunds. Recover it separately only to keep those accounts open.</p>}
       <ul className="mt-2 divide-y divide-line">

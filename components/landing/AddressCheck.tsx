@@ -92,7 +92,7 @@ export function AddressCheck({ address, initial = null }: Props) {
             Check any address
           </h1>
           <p className="mt-6 max-w-[440px] text-16 text-mid">
-            Scan a wallet for rent, rewards and stranded SOL. Paste a mint, token account or multisig to see its excess SOL and who can withdraw it.
+            Scan a wallet for rent, rewards and stranded SOL. Check OpenOrders, Core NFTs and .sol domains, or paste a mint, token account or multisig to see who can withdraw excess SOL.
           </p>
           <p className="mt-3 text-14 text-meta">Read-only. No connection or signature needed.</p>
         </div>
@@ -182,6 +182,7 @@ export function AddressCheck({ address, initial = null }: Props) {
                   isOwnWallet={isOwnWallet}
                   copied={copied}
                   onCopy={() => void copyLink(result.owner)}
+                  onRetry={() => { if (target) void scan(target); }}
                 />
               )}
             </AnimatePresence>

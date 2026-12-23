@@ -1,7 +1,8 @@
 "use client";
 
 import { ChevronDown } from "lucide-react";
-import { FEE_PERCENT_LABEL, SWAP_PERCENT_LABEL } from "@/lib/config";
+import { FEE_PERCENT_LABEL } from "@/lib/config";
+import { ServiceFeeNotice } from "@/components/app/ReviewScreen";
 import { reviewChange, type ReviewStep } from "@/lib/discover/prepareReview";
 import { units } from "@/lib/discover/balances";
 import { balanceAmounts } from "@/lib/discover/totals";
@@ -30,7 +31,6 @@ function ApprovalList({ steps, demo }: { steps: ReviewStep[]; demo: boolean }) {
                 </div>
               ))}
             </dl>
-            {!demo && !!action.rentFee && <p className="mt-1">Includes {sol(action.rentFee)} for SolCleanup ({FEE_PERCENT_LABEL} of rent).</p>}
             {!demo && accounts.map((a) => (
               <div key={a.address} className="mt-1 flex flex-wrap justify-between gap-2">
                 <span className="break-all">{a.symbol} <span className="font-mono">{shortAddress(a.address, 6)}</span></span>
@@ -51,7 +51,14 @@ export function SelectionPreview({ steps, compact = false, demo = false, grouped
     sum + (action.minimumGain ?? 0n) - BigInt(action.swapRentLamports ?? 0), 0n);
   const accounts = steps.flatMap((s) => s.jobs.flatMap((j) => j.accounts ?? []));
   const tokenPayout = steps.some((s) => s.preview.action.credits?.length);
-  const rewardFees = balanceAmounts(steps.flatMap((s) => s.preview.action.rewardFees ?? []));
+  const fees: [string, string][] = [];
+  for (const [i, { preview: { action } }] of steps.entries()) {
+    const prefix = steps.length > 1 ? `#${i + 1} · ` : "";
+    for (const [label, value] of action.feeDetails ?? []) fees.push([prefix + label, value]);
+    if (action.rentFee) fees.push([prefix + "Rent · " + FEE_PERCENT_LABEL, sol(action.rentFee)]);
+    const rewards = action.rewardFees?.filter(item => (item.lamports ?? item.raw ?? 0n) > 0n);
+    if (rewards?.length) fees.push([prefix + "Rewards · " + FEE_PERCENT_LABEL, balanceAmounts(rewards).join(" + ")]);
+  }
   const change = reviewChange(steps);
   const summary = [
     accounts.length && plural(accounts.length + swaps.length, "account"),
@@ -80,11 +87,9 @@ export function SelectionPreview({ steps, compact = false, demo = false, grouped
         </details>
       )}
       {swaps.length > 0 && <p className="mb-2 text-12 text-mid">
-        Swap minimum <span className="font-mono text-hi">{sol(proceeds)}</span> after the {SWAP_PERCENT_LABEL} swap fee, before rent and network costs.
+        Swap minimum <span className="font-mono text-hi">{sol(proceeds)}</span> after swap fees, before rent and network costs.
       </p>}
-      {rewardFees.length > 0 && <p className="mb-2 flex flex-wrap justify-between gap-x-3 [overflow-wrap:anywhere]">
-        SolCleanup reward fee <span className="font-mono text-hi">{rewardFees.join(" + ")}</span>
-      </p>}
+      <ServiceFeeNotice rows={fees} />
       <ReturnAmount label={label} change={change} />
       {tokenPayout && <p className="mt-2">Token payouts are separate. The SOL estimate includes deposits for new receiving accounts.</p>}
       {steps.length > 1 && <p className="mt-2">{demo ? "One demo approval for all transactions." :

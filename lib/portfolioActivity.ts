@@ -1,3 +1,5 @@
+import { cleanupProgram } from "./assetPrograms";
+import { claimOwnerIndex } from "./claimOwner";
 import type { ParsedTransactionWithMeta } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from "./config";
 import { TOKEN_METADATA_PROGRAM_ID } from "./nft";
@@ -41,7 +43,8 @@ export function readClaim(
   const { message } = tx.transaction;
   const { preBalances, postBalances, preTokenBalances, postTokenBalances } = tx.meta;
   const keys = message.accountKeys.map((k) => k.pubkey.toBase58());
-  if (keys[0] !== wallet || !Number.isSafeInteger(preBalances[0]) || !Number.isSafeInteger(postBalances[0])) return null;
+  const ownerIndex = claimOwnerIndex(message);
+  if (keys[ownerIndex] !== wallet || !Number.isSafeInteger(preBalances[ownerIndex]) || !Number.isSafeInteger(postBalances[ownerIndex])) return null;
   const assets: Asset[] = [];
   const kinds = new Set<Kind>();
   let paidFee = false,
@@ -102,6 +105,13 @@ export function readClaim(
       burned++;
       const mint = ix.accounts[4]?.toBase58();
       if (mint) assets.push({ kind: "burn", mint, raw: "1", decimals: 0 });
+    } else if (cleanupProgram(id, ix.data)) {
+      protocol = cleanupProgram(id, ix.data);
+      if (protocol === "Metaplex Core") {
+        burned++;
+        const mint = ix.accounts[0]?.toBase58();
+        if (mint) assets.push({ kind: "burn", mint, raw: "1", decimals: 0 });
+      } else closed++;
     } else if (id === BUBBLEGUM_PROGRAM_ID.toBase58()) {
       burned++;
     } else if ((id === TOKEN_PROGRAM_ID || id === TOKEN_2022_PROGRAM_ID) && ix.data === "f") {
@@ -154,7 +164,7 @@ export function readClaim(
   return {
     signature: sig,
     time: tx.blockTime,
-    receivedLamports: postBalances[0]! - preBalances[0]!,
+    receivedLamports: postBalances[ownerIndex]! - preBalances[ownerIndex]!,
     closed,
     burned,
     activity: { kinds: [...kinds], protocol, assets, swapOutput },

@@ -46,7 +46,8 @@ import {
   TOKEN_PROGRAM_ID,
   VALUE_THRESHOLD_USD,
 } from "./config";
-import { mustPreserve, rewardFeeFor } from "./cleanup";
+import { isDomainMint } from "./discover/domains";
+import { mustPreserve, protectedDomain, rewardFeeFor } from "./cleanup";
 import { fetchPrices } from "./market";
 import { BatchSigningError, checkWalletBlockhash, signBatch, signReviewed, type ConfirmNetworkFee, type FeeQuote } from "./walletBatch";
 import { sendWalletClose, type CloseSender } from "./walletClose";
@@ -222,6 +223,7 @@ export function buildInstructions(
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityMicroLamports }),
   ];
   for (const a of batch.accounts) {
+    if (protectedDomain(a)) throw new Error("Protected .sol domains cannot be burned.");
     if (a.kind === "nft" && a.nft) {
       // Token Metadata burns the NFT and closes token, metadata and edition accounts in one go.
       ixs.push(createBurnNftInstruction(owner, new PublicKey(a.mint), new PublicKey(a.address), a.nft));
@@ -504,6 +506,13 @@ export async function preflightCheck(
   for (const a of accounts) {
     const reason = a.kind === "pump" ? pumpProblems.get(a.address) : undefined;
     if (reason) offenders.push({ account: a, uiAmount: 0, valueUsd: null, reason });
+  }
+  const possibleDomains = accounts.filter(a => a.kind === "nft" ||
+    (a.kind === "token" && a.burn && a.decimals === 0 && a.amountRaw === "1"));
+  for (const account of possibleDomains) {
+    if (protectedDomain(account) || await isDomainMint(connection, account.mint).catch(() => true)) {
+      offenders.push({ account, uiAmount: 1, valueUsd: null, reason: "Possible .sol domain. Burn disabled." });
+    }
   }
   const burnMints = accounts.filter((a) => a.kind === "token" && a.burn).map((a) => a.mint);
   const prices = burnMints.length ? await fetchPrices(burnMints) : new Map<string, number>();

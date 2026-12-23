@@ -7,16 +7,18 @@
  */
 import { motion, useReducedMotion } from "framer-motion";
 import { Check, Link2, ShieldCheck } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Results } from "@/lib/discover";
-import { rewardTotals } from "@/lib/discover/totals";
+import { incompleteRewards, rewardTotals } from "@/lib/discover/totals";
 import { rewardRows } from "@/lib/discover/selection";
 import type { CheckSummary } from "@/lib/checkSummary";
-import { FEE_PERCENT_LABEL, VALUE_THRESHOLD_USD } from "@/lib/config";
+import { VALUE_THRESHOLD_USD } from "@/lib/config";
 import { formatUsd, plural, shortAddress } from "@/lib/format";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { LinkButton } from "@/components/ui/Button";
 import { StrandedSummary } from "@/components/scan/Stranded";
+import { sourceInfo } from "@/components/scan/Rewards";
+import { ExtraAssets } from "@/components/app/ExtraAssets";
 import type { ScanEstimate } from "@/lib/discover/scanEstimate";
 import { sol } from "@/lib/discover/transaction";
 import { ConnectButton } from "@/components/ui/ConnectButton";
@@ -60,6 +62,7 @@ export function CheckResult({
   rewards,
   copied,
   onCopy,
+  onRetry,
 }: {
   /** Aggregates only: never token names, mints or balances. */
   result: CheckSummary;
@@ -68,7 +71,9 @@ export function CheckResult({
   rewards?: Results;
   copied: boolean;
   onCopy: () => void;
+  onRetry: () => void;
 }) {
+  const [assetsOpen, setAssetsOpen] = useState(false);
   const reduce = !!useReducedMotion();
   const t = result.totals;
   const stranded = estimate?.stranded;
@@ -122,7 +127,7 @@ export function CheckResult({
             Excluded from the total because prices are unavailable · {estimate.excluded.join(" · ")}
           </p>
         )}
-        {estimate && !canClaim && !estimate.partial && <p className="mt-2 text-14 text-mid">No recoverable balances found.</p>}
+        {estimate && !canClaim && !estimate.partial && <p className="mt-2 text-14 text-mid">No refundable token rent, rewards or stranded SOL found.</p>}
 
         {t.accounts > 0 && (
           <>
@@ -158,16 +163,19 @@ export function CheckResult({
         {rewards && (
           <div className="mt-5 border-t border-line pt-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <p className="text-14 text-mid">Unclaimed rewards{amounts.length > 0 && " before the " + FEE_PERCENT_LABEL + " fee"}</p>
+              <p className="text-14 text-mid">Unclaimed rewards{amounts.length > 0 && " before fees"}</p>
               <div className="min-w-0 text-right font-mono text-16 font-medium text-accent-ink [overflow-wrap:anywhere]">
                 {amounts.length ? amounts.map((amount) => <p key={amount}>{amount}</p>) :
-                  <span className="font-sans text-14 text-mid">{partial ? "Incomplete" : "None found"}</span>}
+                  <span className="font-sans text-14 text-mid">{partial ? "Partial check" : "None found"}</span>}
               </div>
             </div>
-            {partial && <p className="mt-1 text-12 text-warn">{paused
-              ? "Claims with unavailable SolCleanup receiving accounts are paused and excluded from the total."
-              : "Some rewards couldn’t be verified."}</p>}
-
+            {partial && <div className="mt-2 space-y-1 text-12 text-warn">
+              {incompleteRewards(rewards).map(source => <p key={source}>
+                {sourceInfo(source).title} · {rewards[source]?.warning || "Couldn’t verify this source."}
+              </p>)}
+              {paused && <p>Claims with unavailable SolCleanup receiving accounts are paused and excluded from the total.</p>}
+              <button type="button" onClick={onRetry} className="py-2 font-medium text-accent-ink hover:underline">Retry scan</button>
+            </div>}
           </div>
         )}
         {estimate && estimate.stakeLamports > 0n && (
@@ -177,6 +185,8 @@ export function CheckResult({
           </div>
         )}
         {stranded && <StrandedSummary data={stranded} />}
+        {estimate && <ExtraAssets key={result.owner} owner={result.owner} readOnly
+          open={assetsOpen} toggle={() => setAssetsOpen(open => !open)} />}
       </div>
 
       {/* Actions */}

@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { NextRequest, type NextFetchEvent } from "next/server";
 import { middleware } from "../middleware";
-import { PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
 import { AccountLayout, NATIVE_MINT_2022 } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519";
 import { canonicalIp, clientIp, geoFromHeaders, inspectRequest } from "../lib/security/detect";
 import { isBanned, logEventEdge } from "../lib/security/edgeDb";
 import { createChallenge, verifyLogin } from "../lib/server/adminAuth";
 import { dedicatedRpc } from "../lib/server/rpcConfig";
+import { sponsorKey } from "../lib/server/gasless";
 import { tokenImage, remoteTokenImage } from "../lib/tokenImage";
 import { eligible, splitCleanup } from "../lib/cleanup";
 import { protectDestinations } from "../lib/discover/selection";
@@ -23,6 +24,23 @@ process.env.SUPABASE_SECRET_KEY = "unit-test";
 process.env.ADMIN_SESSION_SECRET = "test".repeat(10);
 delete process.env.VERCEL;
 delete process.env.NETLIFY;
+
+test("a preview build disables sponsorship even with an otherwise valid sponsor", (t) => {
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  const payer = Keypair.generate();
+  process.env = {
+    ...env,
+    RPC_URL: "https://rpc.example.org",
+    NEXT_PUBLIC_RPC_URL: "https://browser.example.org",
+    NEXT_PUBLIC_SPONSOR_ADDRESS: payer.publicKey.toBase58(),
+    GASLESS_SPONSOR_SECRET_KEY: Buffer.from(payer.secretKey).toString("base64"),
+    SC_DISABLE_SPONSOR: "1",
+  };
+  assert.equal(sponsorKey(), null);
+  process.env.SC_DISABLE_SPONSOR = "0";
+  assert.ok(sponsorKey()?.publicKey.equals(payer.publicKey));
+});
 
 test("browser RPC credentials cannot double as a server endpoint", () => {
   const client = "https://browser.example.org/?api-key=public";

@@ -13,7 +13,7 @@ const SAME_AS = [X_URL, DISCORD_URL, GITHUB_URL].filter((u) => u.startsWith("htt
 
 const DEFAULT_TITLE = "SolCleanup · Close empty Solana token accounts and reclaim SOL rent";
 const DEFAULT_DESCRIPTION =
-  "Close the empty token accounts in your Solana wallet and get back the SOL rent they hold. Non-custodial, simulated before you sign, fee shown up front.";
+  "Close empty Solana token accounts and reclaim their SOL rent. Check your estimated return after service fees before signing in your wallet.";
 const GOOGLE_VERIFICATION = process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION?.trim();
 
 export const metadata: Metadata = {
@@ -37,7 +37,11 @@ export const metadata: Metadata = {
     title: DEFAULT_TITLE,
     description: DEFAULT_DESCRIPTION,
   },
-  icons: { icon: "/icon.svg", apple: "/logo.png" },
+  // Use fresh cache keys for browsers that saved the previous mark.
+  icons: {
+    icon: { url: "/icon.svg?v=tray-1", type: "image/svg+xml", sizes: "any" },
+    apple: "/logo.png?v=tray-1",
+  },
   ...(GOOGLE_VERIFICATION ? { verification: { google: GOOGLE_VERIFICATION } } : {}),
 };
 

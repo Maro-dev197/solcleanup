@@ -1,4 +1,5 @@
-import { motion, useInView, useReducedMotion } from "framer-motion";
+import { motion, useInView } from "framer-motion";
+import { useReducedMotion } from "./useReducedMotion";
 import { RotateCcw, Wallet } from "lucide-react";
 import { useRef, useState } from "react";
 

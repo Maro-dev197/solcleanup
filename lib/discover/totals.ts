@@ -21,12 +21,16 @@ export function netRewards(items: Balance[]) {
   return items.flatMap((item) => (item.lamports ?? item.raw) === undefined ? [] : [splitReward(item).net]);
 }
 
-// Sum exact base units by mint. Stake principal and refundable deposits aren't earnings.
-export function rewardTotals(results: Results) {
-  const partial = earnings.some((source) => {
+export function incompleteRewards(results: Results) {
+  return earnings.filter((source) => {
     const r = results[source];
     return !r || r.warning || r.unavailable || r.items.some((i) => (i.lamports ?? i.raw) === undefined);
   });
+}
+
+// Sum exact base units by mint. Stake principal and refundable deposits aren't earnings.
+export function rewardTotals(results: Results) {
+  const partial = incompleteRewards(results).length > 0;
   const amounts = balanceAmounts(earnings.flatMap((id) => results[id]?.items ?? []));
   return { amounts, partial };
 }

@@ -1,7 +1,15 @@
+import { domainName } from "./assetPrograms";
 import { NATIVE_MINT_2022 } from "@solana/spl-token";
 import { LST_MINTS, LP_NAME_PATTERNS } from "./protected";
 import type { ScannedAccount } from "./scan";
-import { FEE_BPS, GROUP_SWAP_MIN_USD, SWAP_BPS, SWAP_MIN_USD, WSOL_MINT } from "./config";
+import { FEE_BPS, GASLESS_FEE_BPS, GROUP_SWAP_MIN_USD, SWAP_BPS, SWAP_MIN_USD, WSOL_MINT } from "./config";
+
+/** Apply the sponsored rate once to the combined rent, rounded down to lamports. */
+export function gaslessQuote(gross: number) {
+  if (!Number.isSafeInteger(gross) || gross < 0) throw new Error("Invalid rent amount");
+  const fee = Number(BigInt(gross) * BigInt(GASLESS_FEE_BPS) / 10_000n);
+  return { fee, net: gross - fee };
+}
 
 export const swapRule = `Swap one balance worth at least $${SWAP_MIN_USD}, or two or more worth at least $${GROUP_SWAP_MIN_USD} each.`;
 export const swapFeeFor = (lamports: bigint) => lamports * BigInt(SWAP_BPS) / 10_000n;
@@ -22,7 +30,11 @@ export function estimatedSwapProceeds(swaps: ScannedAccount[], solUsd?: number |
 }
 
 const wrapped = new Set([WSOL_MINT, NATIVE_MINT_2022.toBase58()]);
+export function protectedDomain(a: ScannedAccount) {
+  return a.amountRaw !== "0" && [a.name, a.symbol, a.nft?.name].some(name => name && domainName(name));
+}
 function reserved(a: ScannedAccount) {
+  if (protectedDomain(a)) return true;
   return (a.kind === "token" || a.kind === "nft") && a.amountRaw !== "0" && (wrapped.has(a.mint) || !!LST_MINTS[a.mint] ||
     LP_NAME_PATTERNS.some(re => re.test(a.symbol + " " + a.name)));
 }

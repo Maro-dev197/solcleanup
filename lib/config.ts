@@ -7,7 +7,10 @@
 export const FEE_WALLET = "HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp";
 
 /** Service fee on recovered rent, standalone excess SOL and protocol rewards. */
-export const FEE_BPS = 350; // 3.5% — single source of truth, easy to change
+export const FEE_BPS = 350;
+/** Replaces the standard rent fee when SolCleanup sponsors the network fee. */
+export const GASLESS_FEE_BPS = 500;
+export const GASLESS_FEE_PERCENT_LABEL = `${GASLESS_FEE_BPS / 100}%`;
 
 /** Charged once on swap proceeds, separately from the original account's rent. */
 export const SWAP_BPS = 300;
@@ -18,8 +21,8 @@ export const SWAP_LIMIT = 20;
 
 /**
  * Referrals: share of the service fee (not extra) paid to the referrer, in
- * basis points of the fee. 2500 = 25% of the 3.5% fee = 0.875% of the rent. Paid by
- * a second transfer in the same transaction; the user pays the same 3.5%.
+ * basis points of the applicable fee. A second transfer pays that share
+ * from the service fee without increasing what the owner pays.
  */
 export const REFERRAL_SHARE_BPS = 2500;
 /**

@@ -74,6 +74,13 @@ export function validateAccumulator(data: Buffer, accountOwner: string, owner: P
   return null;
 }
 
+// Some Pump.fun PDAs have a valid discriminator but every field, including
+// the user, is unset. This is never proof of ownership for a close.
+export function blankPumpAccumulator(data: Buffer, accountOwner: string) {
+  return accountOwner === PUMP_PROGRAM_ID && data.length === 137 &&
+    data.subarray(0, 8).equals(ACCUMULATOR_DISCRIMINATOR) && data.subarray(8).every(b => b === 0);
+}
+
 /**
  * Reasons this accumulator must not be closed (empty array = safe to close).
  * `wsolCashback` is the raw balance of PumpSwap's cashback token account
@@ -87,6 +94,7 @@ export function pumpCloseBlockers(
   wsolCashback: bigint | null,
   nativeClaim = 0n,
 ): string[] {
+  if (blankPumpAccumulator(data, accountOwner)) return ["Pump.fun user field is unset. Account protected."];
   const invalid = validateAccumulator(data, accountOwner, owner, program);
   if (invalid) return [invalid];
   const u64 = (o: number) => readAmount(data, o);

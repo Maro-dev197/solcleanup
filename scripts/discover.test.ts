@@ -85,6 +85,60 @@ test("Pump and PumpSwap count only held cashback, above reserve, for the correct
   }
 });
 
+test("Scan verifies blank Pump.fun cashback by unsigned simulation and keeps the reserve protected", async () => {
+  const { fetchPumpRewards, nativeCashbackInstruction } = await import("../lib/pump");
+  const { TransactionMessage } = await import("@solana/web3.js");
+  const owner = Keypair.generate().publicKey;
+  const account = accumulatorAddress(owner, PUMP_PROGRAM_ID);
+  const data = dataFor(137, "56ff700e66359afa");
+  const source = info(data, new PublicKey(PUMP_PROGRAM_ID), 1_844_400);
+  const recipient = { lamports: 395_865_850 };
+  const reserve = { owner: PUMP_PROGRAM_ID, lamports: 682_375 };
+  let simulations = 0;
+  const connection = rpc({
+    getMultipleAccountsInfo: async (addresses: PublicKey[]) => {
+      assert.ok(addresses[0]!.equals(account));
+      return [source, null, null, null];
+    },
+    getMinimumBalanceForRentExemption: async () => 682_375,
+    getBalance: async () => 394_708_825,
+    getLatestBlockhash: async () => ({ blockhash: PublicKey.default.toBase58() }),
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async (tx: import("@solana/web3.js").VersionedTransaction, options: { sigVerify: boolean; accounts: { addresses: string[] } }) => {
+      simulations++;
+      assert.equal(options.sigVerify, false);
+      assert.deepEqual(options.accounts.addresses, [owner.toBase58(), account.toBase58()]);
+      assert.ok(tx.signatures.every(sig => sig.every(byte => byte === 0)));
+      const expected = new TransactionMessage({ payerKey: owner, recentBlockhash: PublicKey.default.toBase58(),
+        instructions: [nativeCashbackInstruction(owner)] }).compileToV0Message();
+      assert.deepEqual(tx.message.serialize(), expected.serialize());
+      return { value: { err: null, accounts: [recipient, reserve] } };
+    },
+  });
+  const result = await pumpBalances(connection, owner, false);
+  assert.equal(result.warning, undefined);
+  assert.deepEqual(result.items.map(item => item.lamports), [1_162_025n]);
+  const [rent] = await fetchPumpRewards(connection, owner);
+  assert.ok(rent?.reasons.length);
+  assert.equal(rent?.info.cashbackLamports, undefined);
+
+  recipient.lamports--;
+  await assert.rejects(pumpBalances(connection, owner, false), /Unverified/);
+  recipient.lamports++;
+  reserve.lamports--;
+  await assert.rejects(pumpBalances(connection, owner, false), /Unverified/);
+  reserve.lamports++;
+  data[136] = 1;
+  await assert.rejects(pumpBalances(connection, owner, false), /Invalid accumulator/);
+  data[136] = 0;
+  source.owner = new PublicKey(PUMP_AMM_PROGRAM_ID);
+  await assert.rejects(pumpBalances(connection, owner, false), /Invalid accumulator/);
+  source.owner = new PublicKey(PUMP_PROGRAM_ID);
+  data.set(wallet.toBytes(), 8);
+  await assert.rejects(pumpBalances(connection, owner, false), /Invalid accumulator/);
+  assert.equal(simulations, 3);
+});
+
 test("stake must be unlocked, inactive and under this wallet’s withdrawal authority", async () => {
   const clock = Buffer.alloc(40);
   clock.writeBigUInt64LE(10n, 16);
@@ -160,6 +214,44 @@ test("Orca combines checkpoints, fixed and dynamic ticks, and rewards without co
   assert.ok(partial.fees.warning);
   assert.equal(partial.fees.items[0]?.amount, "0.000001 USDC");
   assert.equal(growthOwed(0n, 0n, 0n, (1n << 128n) - (1n << 64n), 1n), 1n);
+});
+
+test("manual-only hSOL and cNFT selections have a dashboard action even with no Ready or Burn tab rows", async (t) => {
+  const { scanWallet, computeTotals } = await import("../lib/scan");
+  const { defaultSelection, hasTableActions } = await import("../lib/discover/selection");
+  const { splitCleanup } = await import("../lib/cleanup");
+  const { makeBatches, buildInstructions } = await import("../lib/close");
+  const { TokenInstruction } = await import("@solana/spl-token");
+  t.mock.method(globalThis, "fetch", async () => Response.json([]));
+  const owner = Keypair.generate().publicKey;
+  const mint = "he1iusmfkpAdwvxLNGV8Y1iSbj4rUy6yMhEA3fotn9A";
+  const connection = rpc({
+    getParsedTokenAccountsByOwner: async (_owner: PublicKey, { programId }: { programId: PublicKey }) => ({
+      value: programId.toBase58() !== TOKEN_PROGRAM_ID ? [] : [0, 1].map(amount => ({
+        pubkey: Keypair.generate().publicKey, account: { lamports: 750000, data: { parsed: { info: {
+          owner: owner.toBase58(), mint, state: "initialized", tokenAmount: { amount: String(amount), decimals: 9, uiAmount: amount / 1e9 },
+        } } } },
+      })),
+    }),
+    getMultipleParsedAccounts: async () => ({ value: [{ data: { parsed: { info: { decimals: 9, supply: "1000000000" } } } }] }),
+    getMultipleAccountsInfo: async () => [null, null, null, null],
+  });
+  const { accounts } = await scanWallet(connection, owner, undefined, "scan");
+  const empty = accounts.find(a => a.amountRaw === "0")!;
+  const funded = accounts.find(a => a.amountRaw === "1")!;
+  assert.equal(defaultSelection(accounts, []).size, 0);
+  assert.equal(hasTableActions([funded], []), false);
+  assert.equal(hasTableActions([empty], []), true);
+  assert.equal(empty.status, "protected");
+  assert.equal(empty.burn, false);
+  const { closes } = splitCleanup([empty]);
+  const totals = computeTotals(closes, new Set([empty.address]));
+  assert.equal(totals.closable, 1);
+  assert.equal(totals.burns, 0);
+  const tokenOps = buildInstructions(owner, makeBatches(closes)[0]!, 100000, 0)
+    .filter(ix => ix.programId.toBase58() === TOKEN_PROGRAM_ID);
+  assert.deepEqual(tokenOps.map(ix => ix.data[0]), [TokenInstruction.CloseAccount]);
+  assert.equal(hasTableActions([{ ...empty, kind: "cnft", burn: true, amountRaw: "1", lamports: 0 }], []), true);
 });
 
 test("a failed source leaves the other results intact and rent excludes frozen accounts", async (t) => {
@@ -426,7 +518,7 @@ test("Burn routes selected balances from eight cents into swaps and skips unsupp
 });
 
 test("Scan groups rewards by mint without mixing in rent or inactive stake", async () => {
-  const { rewardTotals } = await import("../lib/discover/totals");
+  const { rewardTotals, incompleteRewards } = await import("../lib/discover/totals");
   const usd = { label: "Cashback", mint: USDC, amount: "1 USDC", decimals: 6, raw: 1000000n };
   const principal = { items: [{ label: "Deposit", amount: "1 SOL", lamports: 1000000000n }] };
   const results = {
@@ -440,6 +532,8 @@ test("Scan groups rewards by mint without mixing in rent or inactive stake", asy
   const amounts = ["0.01 SOL", "1.000001 USDC"];
   assert.deepEqual(rewardTotals(results), { amounts, partial: false });
   assert.deepEqual(rewardTotals({ ...results, lp: { items: [], unavailable: true } }), { amounts, partial: true });
+  assert.deepEqual(incompleteRewards({ ...results, lp: { items: [], unavailable: true },
+    swap: { items: [], warning: "Check again" }, farm: undefined }), ["swap", "lp", "farm"]);
 });
 
 test("Pump rent excludes an account holding cashback even with zero accrued counters", async () => {
@@ -554,7 +648,8 @@ test("SPL and Token-2022 recover only to the token owner and recheck the live so
     assert.equal(transfer.lamports, 3500n);
     assert.ok(transfer.fromPubkey.equals(owner));
     assert.equal(transfer.toPubkey.toBase58(), FEE_WALLET);
-    assert.ok(action.details.some(([name, value]) => name.includes("3.5%") && value === "0.0000035 SOL"));
+    assert.ok(action.feeDetails?.some(([name, value]) => name.includes("3.5%") && value === "0.0000035 SOL"));
+    assert.ok(!action.details.some(([name]) => name.includes("3.5%")));
     const ix = action.instructions[0]!;
     assert.equal(ix.programId.toBase58(), id);
     assert.deepEqual([...ix.data], [38]);
@@ -1151,7 +1246,8 @@ test("small selected balances share a review with 3% deducted once per swap and 
     return sum + minimum - minimum * 3n / 100n - 10000n;
   }, 3935812n);
   assert.equal(reviewChange(steps), net);
-  assert.ok(steps.every(s => s.preview.action.details.some(([label]) => label === "Swap fee · 3%")));
+  assert.ok(steps.every(s => s.preview.action.feeDetails?.some(([label]) => label === "Swap fee · 3%")));
+  assert.ok(steps.every(s => !s.preview.action.details.some(([label]) => /^(Swap|Rent) fee/.test(label))));
 });
 
 test("rent cannot mask an uneconomic swap", async () => {

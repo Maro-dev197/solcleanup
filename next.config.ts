@@ -26,6 +26,11 @@ const CSP = [
 ].join("; ");
 
 const nextConfig: NextConfig = {
+  // Netlify provides the deploy context at build time. Inline only the
+  // non-sensitive decision so Functions need no runtime context variable.
+  env: {
+    SC_DISABLE_SPONSOR: process.env.NETLIFY === "true" && process.env.CONTEXT !== "production" ? "1" : "0",
+  },
   outputFileTracingRoot: path.join(__dirname),
   reactStrictMode: true,
   // Keep the navbar pages compiled when switching among them during development.

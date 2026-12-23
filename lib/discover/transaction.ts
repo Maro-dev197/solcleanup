@@ -15,9 +15,11 @@ export function requireCheck(ok: unknown, message = "The account changed. Scan a
 }
 
 export interface Action {
-  kind?: "stranded";
+  kind?: "stranded" | "orders" | "core";
+  closedAsset?: PublicKey;
   title: string;
   details: [string, string][];
+  feeDetails?: [string, string][];
   instructions: TransactionInstruction[];
   tables?: AddressLookupTableAccount[];
   signer?: Keypair;
@@ -65,13 +67,22 @@ async function simulateAction(connection: Connection, owner: PublicKey, action: 
     discovery ? undefined : connection.getFeeForMessage(msg, "confirmed"),
     connection.simulateTransaction(tx, {
       commitment: "confirmed", sigVerify: false,
-      accounts: { encoding: "base64", addresses: [owner, ...credits.map((c) => c.address)].map((a) => a.toBase58()) },
+      accounts: { encoding: "base64", addresses: [owner, ...credits.map((c) => c.address), ...(action.closedAsset ? [action.closedAsset] : [])].map((a) => a.toBase58()) },
     }),
   ]);
   const fee = cost?.value;
   const after = simulation.value.accounts;
   requireCheck(!simulation.value.err && after?.[0],
+    action.kind === "orders" ? "The exchange couldn’t close this account in simulation. Check the market and any unsettled funds." :
+    action.kind === "core" ? "The Core burn failed in simulation. The NFT may be frozen or restricted." :
     "Simulation failed. Check available SOL for fees and account deposits, then scan again.");
+  if (action.closedAsset) {
+    const post = after[1 + credits.length];
+    // Core keeps a one-byte Uninitialized account. Closed DEX accounts disappear.
+    requireCheck(action.kind === "core" ? post?.data[0] === "AA==" && post.lamports > 0 :
+      post === null || post?.lamports === 0,
+      "Couldn’t verify the asset removal in simulation. Nothing was sent.");
+  }
   const limit = explicitLimit(instructions);
   if (!discovery && !approvedMessage && limit !== undefined) {
     const issue = computeIssue(limit, simulation.value.unitsConsumed, action.closeCount);
@@ -134,9 +145,9 @@ function feeQuote({ action, fee, change }: Preview): FeeQuote {
 }
 
 // Check the actual wallet message (without signatures) immediately before
-// a fixed reward transfer. This preserves credit and minimum-gain checks when
+// a reward transfer or asset removal. Preserve the reviewed checks when
 // a wallet reprices the transaction or refreshes the blockhash.
-async function recheckReward(connection: Connection, owner: PublicKey, preview: Preview,
+async function recheckSignedAction(connection: Connection, owner: PublicKey, preview: Preview,
   signed: VersionedTransaction, quote: FeeQuote, lastValidBlockHeight: number) {
   const { fee, change } = await simulate(connection, owner, preview.action,
     { blockhash: signed.message.recentBlockhash, lastValidBlockHeight }, signed.message);
@@ -158,9 +169,9 @@ export async function approve(connection: Connection, wallet: SigningWallet, pre
   requireCheck(!action.expires || Date.now() < action.expires, "Quote expired before submission. Review again.");
   // The fee transfer has a fixed amount. Recheck the source and the wallet's
   // net reward delta after approval in case the payout changed meanwhile.
-  if (action.kind === "stranded" || action.rewardFees) {
+  if (action.kind || action.rewardFees) {
     await action.recheck();
-    if (action.rewardFees) await recheckReward(connection, wallet.publicKey, preview, signed, quote, lastValidBlockHeight);
+    if (action.rewardFees || action.closedAsset) await recheckSignedAction(connection, wallet.publicKey, preview, signed, quote, lastValidBlockHeight);
     requireCheck(current(), "Wallet changed. Nothing was submitted.");
   }
   if (quote.adjustedFee !== undefined) {
@@ -213,6 +224,8 @@ async function sendCreatorClaim(connection: Connection, owner: PublicKey, send: 
 
 export async function approveSelection(connection: Connection, wallet: SigningWallet, previews: Preview[], events: Events) {
   const { current, phase, broadcast, confirmed } = events;
+  requireCheck(previews.length === 1 || !previews.some(p => p.action.closedAsset),
+    "Review each OpenOrders account or Core NFT separately.");
   requireCheck(previews.length, "Select at least one transaction.");
   if (previews.length === 1 && previews[0]!.action.pumpCreator && wallet.sendCreator) {
     return sendCreatorClaim(connection, wallet.publicKey, wallet.sendCreator, previews[0]!, events);
@@ -266,9 +279,9 @@ export async function approveSelection(connection: Connection, wallet: SigningWa
     check(index);
     // Earlier claims can affect later accounts. Preflight also stays enabled on send.
     const preview = previews[index]!;
-    if (index > 0 || preview.action.kind === "stranded" || preview.action.rewardFees) await preview.action.recheck();
+    if (index > 0 || preview.action.kind || preview.action.rewardFees) await preview.action.recheck();
     const quote = quotes[index]!;
-    if (preview.action.rewardFees) await recheckReward(connection, wallet.publicKey, preview, signed[index]!, quote, block.lastValidBlockHeight);
+    if (preview.action.rewardFees || preview.action.closedAsset) await recheckSignedAction(connection, wallet.publicKey, preview, signed[index]!, quote, block.lastValidBlockHeight);
     if (quote.refreshedBlockhash) await checkWalletBlockhash(connection, quote.refreshedBlockhash);
     await checkHeight(index);
     const outcome = await sendAndConfirm(connection, bytes, block.lastValidBlockHeight, broadcast, quote.refreshedBlockhash);

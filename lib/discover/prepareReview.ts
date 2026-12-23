@@ -92,6 +92,8 @@ export async function prepareReview(connection: Connection, owner: PublicKey, re
       throw error;
     }
   });
+  requireCheck(requested.length === 1 || !built.some(item => item.action?.closedAsset),
+    "Review each OpenOrders account or Core NFT separately.");
   const quoted = built.flatMap(({ job }) => job?.swap ? [job.swap] : []);
   const needsPartner = needsSwapPartner(quoted);
   const jobs: Job[] = [], actions: Action[] = [];

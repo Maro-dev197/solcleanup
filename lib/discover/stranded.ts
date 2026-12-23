@@ -103,7 +103,8 @@ export async function buildRecovery(connection: Connection, owner: PublicKey, it
   return {
     kind: "stranded",
     title: "Recover stranded SOL",
-    details: [["Excess SOL", sol(item.excess)], ["SolCleanup fee · " + FEE_PERCENT_LABEL, sol(fee)],
+    feeDetails: fee > 0n ? [["Stranded SOL · " + FEE_PERCENT_LABEL, sol(fee)]] : [],
+    details: [["Excess SOL", sol(item.excess)],
       ["Rent left in account", sol(item.reserve)], [item.kind, item.address], ["Destination", destination],
       ["Fee wallet", FEE_WALLET]],
     instructions, minimumGain: net, requirePositiveNet: true, recheck,

@@ -1,3 +1,4 @@
+import { claimOwnerIndex } from "../claimOwner";
 import type { Connection, ParsedTransactionWithMeta } from "@solana/web3.js";
 import { reviewChange, type ReviewStep } from "./prepareReview";
 
@@ -18,7 +19,7 @@ export function claimReceipt(step: ReviewStep, index: number, signature: string)
   const { action } = step.preview;
   return {
     index, ok: true, signature, title: action.title,
-    accounts: step.jobs.reduce((n, job) => n + (job.accounts?.length ?? 0), action.expires ? 1 : 0),
+    accounts: step.jobs.reduce((n, job) => n + (job.accounts?.length ?? 0), action.expires || action.kind === "orders" ? 1 : 0),
     netLamports: Number(reviewChange([step])),
     estimated: true,
     swapRentLamports: action.swapRentLamports,
@@ -26,13 +27,14 @@ export function claimReceipt(step: ReviewStep, index: number, signature: string)
   };
 }
 
-// The payer's transaction-specific delta already includes cashback, rent and
+// The owner's transaction-specific delta already includes cashback, rent and
 // all deductions. A whole-wallet balance lookup can include unrelated activity.
 export function confirmedChange(tx: ParsedTransactionWithMeta | null, owner: string, signature: string) {
-  if (!tx?.meta || tx.meta.err || tx.transaction.signatures[0] !== signature ||
-      tx.transaction.message.accountKeys[0]?.pubkey.toBase58() !== owner) return null;
-  const before = tx.meta.preBalances[0];
-  const after = tx.meta.postBalances[0];
+  if (!tx?.meta || tx.meta.err || tx.transaction.signatures[0] !== signature) return null;
+  const ownerIndex = claimOwnerIndex(tx.transaction.message);
+  if (tx.transaction.message.accountKeys[ownerIndex]?.pubkey.toBase58() !== owner) return null;
+  const before = tx.meta.preBalances[ownerIndex];
+  const after = tx.meta.postBalances[ownerIndex];
   if (before === undefined || after === undefined || !Number.isSafeInteger(before) || !Number.isSafeInteger(after)) return null;
   return after - before;
 }

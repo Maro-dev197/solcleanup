@@ -4,7 +4,7 @@
  * copy follows the product if either changes.
  */
 import type { ReactNode } from "react";
-import { FEE_BPS, FEE_PERCENT_LABEL, FEE_WALLET, MAX_CLOSES_PER_TX, TOKEN_2022_PROGRAM_ID, VALUE_THRESHOLD_USD, solscanAccount } from "@/lib/config";
+import { FEE_BPS, FEE_WALLET, MAX_CLOSES_PER_TX, TOKEN_2022_PROGRAM_ID, VALUE_THRESHOLD_USD, solscanAccount } from "@/lib/config";
 import { H2, H3, L, Note, Pre, Prose, Table, X } from "@/components/learn/Prose";
 import {
   ACCOUNT_OVERHEAD_BYTES,
@@ -36,8 +36,6 @@ export interface LearnArticle {
 const BASE_FEE_LAMPORTS = 5_000;
 const feeOn = (lamports: number, bps = FEE_BPS) => Math.floor((lamports * bps) / 10_000);
 const pct = (bps: number) => `${(bps / 100).toLocaleString("en-US", { maximumFractionDigits: 2 })}%`;
-/** "higher than", "lower than" or "the same as", comparing our fee to another rate. */
-const vs = (otherBps: number) => (FEE_BPS > otherBps ? "higher than" : FEE_BPS < otherBps ? "lower than" : "the same as");
 
 const SOURCES = {
   rentDocs: "https://solana.com/docs/core/accounts",
@@ -266,8 +264,7 @@ spl-token close --address <TOKEN_ACCOUNT_ADDRESS>`}</Pre>
           on the live chain before your wallet sees it.
         </li>
         <li>
-          <strong>Charges {FEE_PERCENT_LABEL}.</strong> A fee of {FEE_PERCENT_LABEL} of the rent each transaction returns is paid
-          inside that same transaction, so it&apos;s only paid if the closes succeed.
+          <strong>Rent fees.</strong> SolCleanup deducts a service fee from successful refunds. Gasless cleanup covers network costs and uses a different <L href="/docs#fees">service fee rate</L>.
         </li>
       </ul>
       <p>
@@ -279,8 +276,8 @@ spl-token close --address <TOKEN_ACCOUNT_ADDRESS>`}</Pre>
       <Table
         head={["", "Command line", "SolCleanup"]}
         rows={[
-          ["Service fee", "None", `${FEE_PERCENT_LABEL} of rent returned`],
-          ["Network fee", `${lamportsLabel(BASE_FEE_LAMPORTS)} lamports per account`, `${lamportsLabel(BASE_FEE_LAMPORTS)} lamports per ${MAX_CLOSES_PER_TX} accounts, plus a priority fee`],
+          ["Service fee", "None", <L key="rates" href="/docs#fees">Standard and gasless rates</L>],
+          ["Network fee", `${lamportsLabel(BASE_FEE_LAMPORTS)} lamports per account`, `${lamportsLabel(BASE_FEE_LAMPORTS)} lamports per ${MAX_CLOSES_PER_TX} accounts, plus a priority fee. SolCleanup covers network fees for gasless cleanup.`],
           ["Where your key is", "Keypair file or hardware wallet", "Your browser wallet"],
           ["Choosing what's safe", "You", "Rules in code, then you review"],
           ["Dust and NFTs", "Burn by hand", "Optional, confirmed by name"],
@@ -379,9 +376,9 @@ function HowMuchLocked() {
       <H2 id="receive">What you&apos;d actually receive</H2>
       <p>
         Closing returns each account&apos;s full balance to you. What you keep depends on how you close them. Doing it yourself costs
-        only network fees. Through SolCleanup, a {FEE_PERCENT_LABEL} fee is taken from the rent inside the same transaction, so a
-        standard account opened today returns {sol(net)} SOL and an older one {sol(netLegacy)} SOL, before network fees. The exact
-        amount is always shown before you sign. The <L href="/learn/solana-wallet-cleanup-fees">fee comparison</L> covers the
+        only network fees. With standard SolCleanup, after the <L href="/docs#fees">service fee</L>, a
+        standard account opened today returns {sol(net)} SOL and an older one {sol(netLegacy)} SOL, before network fees.
+        The <L href="/learn/solana-wallet-cleanup-fees">fee comparison</L> covers the
         alternatives.
       </p>
 
@@ -438,17 +435,12 @@ function HowMuchLocked() {
 
 function Fees() {
   const r100 = 100 * TOKEN_ACCOUNT_RENT;
-  const ours = feeOn(TOKEN_ACCOUNT_RENT);
-  // Reference rates plus ours, sorted; a reference rate equal to ours is folded into our row.
-  const reference: [string, number][] = [200, 500, 1500].filter((bps) => bps !== FEE_BPS).map((bps) => [pct(bps), bps]);
-  const rates: [string, number][] = [...reference, [`${FEE_PERCENT_LABEL} (SolCleanup)`, FEE_BPS]];
-  rates.sort((a, b) => a[1] - b[1]);
+  const rates = [200, 500, 1500];
   return (
     <Prose>
       <p>
         Closing empty token accounts gives you back the SOL rent they hold. What it costs depends on how you do it. There are two
-        parts: Solana&apos;s network fee, which everyone pays, and a service fee, which only tools charge. This page lays out both,
-        with SolCleanup&apos;s fee next to others&apos;, including the ones that are cheaper.
+        parts to compare. Check who pays the network fee and how much of the refund each tool keeps.
       </p>
 
       <H2 id="network">The network fee</H2>
@@ -461,12 +453,12 @@ function Fees() {
 
       <H2 id="ours">SolCleanup&apos;s fee</H2>
       <p>
-        SolCleanup charges <strong>{FEE_PERCENT_LABEL} of the rent each transaction returns</strong>, rounded down to the lamport.
-        It&apos;s a SOL transfer inside the same transaction as the closes, so it can only be paid if they succeed; a failed
-        transaction costs no service fee. For a standard account opened today that&apos;s {lamportsLabel(ours)} lamports of the{" "}
-        {lamportsLabel(TOKEN_ACCOUNT_RENT)} it returns. Burning compressed NFTs returns no rent, so it carries no service fee.
+        SolCleanup deducts a percentage of recovered rent in the same transaction that closes the accounts.
+        The fee rounds down to the lamport and applies only if the transaction succeeds.
+        See <L href="/docs#fees">Docs</L> for rates and worked examples.
       </p>
       <p>
+        For eligible wallets, <L href="/docs#gasless">gasless cleanup</L> uses a different rate and SolCleanup pays the network fee.
         If you arrived through someone&apos;s referral link, part of that same fee goes to them. You pay exactly the same amount
         either way. The fee wallet is public: <X href={solscanAccount(FEE_WALLET)}>view it on Solscan</X>.
       </p>
@@ -483,13 +475,11 @@ function Fees() {
           ["Sol Incinerator", "About 0.00004 SOL per standard account; its blog states a 2% base recovery fee", <X key="i" href={SOURCES.incinerator}>sol-incinerator.com</X>],
           ["ClaimYourSol", "5%, falling to 1% on the first day of each month (20% until May 2026)", <X key="c" href={SOURCES.cysReview}>Solana Compass review</X>],
           ["RefundYourSOL", "Starting at 15%, matchable down to 2%", <X key="r" href={SOURCES.refund}>refundyoursol.com</X>],
-          ["SolCleanup", `${FEE_PERCENT_LABEL} of rent returned`, <L key="s" href="/docs">SolCleanup docs</L>],
+          ["SolCleanup", "Percentage of recovered rent", <L key="s" href="/docs#fees">Standard and gasless rates</L>],
         ]}
       />
       <p>
-        Put plainly: SolCleanup&apos;s {FEE_PERCENT_LABEL} is {vs(200)} Sol Incinerator&apos;s roughly 2%, {vs(500)} ClaimYourSol&apos;s
-        standard 5%, and {vs(1500)} RefundYourSOL&apos;s 15% starting rate. The command line is free apart from network fees. The
-        ClaimYourSol figure comes from a third-party review, not the service&apos;s own page.
+        The ClaimYourSol figure comes from a third-party review. Check each provider&apos;s current quote before signing.
       </p>
 
       <H2 id="in-sol">What a percentage means in SOL</H2>
@@ -500,15 +490,15 @@ function Fees() {
       <Table
         caption="Service fee on 100 standard accounts"
         head={["Fee rate", "Fee", "You keep, before network fees"]}
-        rows={rates.map(([label, bps]) => [label, `${sol(feeOn(r100, bps), 5)} SOL`, `${sol(r100 - feeOn(r100, bps), 5)} SOL`])}
+        rows={rates.map((bps) => [pct(bps), `${sol(feeOn(r100, bps), 5)} SOL`, `${sol(r100 - feeOn(r100, bps), 5)} SOL`])}
       />
 
       <H2 id="burns">Fees on dust and NFT burns</H2>
       <p>
-        Some tools price burning differently from closing. SolCleanup doesn&apos;t: the {FEE_PERCENT_LABEL} applies to the rent a
+        SolCleanup charges a <L href="/docs#fees">service fee</L> on the rent a
         transaction returns, whatever the account held. Burning dust before closing adds no extra charge beyond the rent fee on
         that account. Burning an NFT returns the rent of its token, metadata and edition accounts, and the same percentage
-        applies to that total. Burning a compressed NFT returns nothing and costs nothing. Whatever you choose, every burn is
+        applies to that total. Burning a compressed NFT returns no rent and costs only the network fee. Whatever you choose, every burn is
         named and confirmed by you before your wallet opens.
       </p>
 
@@ -589,8 +579,8 @@ export const LEARN_ARTICLES: LearnArticle[] = [
     slug: "solana-wallet-cleanup-fees",
     title: "Solana wallet cleanup fees, compared honestly",
     metaTitle: "Solana wallet cleanup fees compared",
-    description: `What it costs to reclaim SOL rent: network fees, SolCleanup's ${FEE_PERCENT_LABEL} fee and other tools' published rates, including the cheaper ones, with sources.`,
-    summary: "Network fees, SolCleanup's fee and other tools' published rates, including the cheaper ones.",
+    description: "Compare network costs and cleanup services, with sources and a link to SolCleanup’s current rates.",
+    summary: "Network fees, published rates and how to check what you keep.",
     published: "2026-11-18",
     updated: "2026-11-18",
     body: Fees,

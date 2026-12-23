@@ -4,7 +4,7 @@
  * Numbers come from lib/config.
  */
 import { swapRule } from "@/lib/cleanup";
-import { SWAP_PERCENT_LABEL, FEE_PERCENT_LABEL, SWAP_LIMIT } from "@/lib/config";
+import { SWAP_LIMIT } from "@/lib/config";
 
 export interface FaqItem {
   q: string;
@@ -42,7 +42,7 @@ export const FAQ_ITEMS: FaqItem[] = [
   },
   {
     q: "What is stranded SOL and who can recover it?",
-    a: `It’s SOL above the minimum needed to keep a token account or mint open. Paste an address into Scan to see the excess and the required authority. The token owner or mint authority can recover it in App for ${FEE_PERCENT_LABEL} of the excess plus network costs. Closing an empty account already returns its excess, so there’s no additional recovery charge. Wrapped SOL is excluded. Multisig and program-controlled accounts are read-only.`,
+    a: "It’s SOL above the minimum needed to keep a token account or mint open. Paste an address into Scan to see the excess and the required authority. The token owner or mint authority can recover it in App after service and network fees. Closing an empty account already returns its excess, so there’s no additional recovery charge. Wrapped SOL is excluded. Multisig and program-controlled accounts are read-only.",
   },
   {
     q: "Does withdrawing inactive stake include my original SOL?",
@@ -82,7 +82,7 @@ export const FAQ_ITEMS: FaqItem[] = [
   },
   {
     q: "What does SolCleanup charge?",
-    a: `SolCleanup charges ${FEE_PERCENT_LABEL} on protocol rewards, recovered rent and separately withdrawn stranded SOL. Each reward fee comes from the payout in the same asset. Inactive stake withdrawals are exempt. The ${SWAP_PERCENT_LABEL} swap fee is included in the Jupiter quote or taken from the minimum SOL output, once per swap. Each quote allows 0.5% slippage. Network costs apply separately. Token payouts can require a refundable account deposit.`,
+    a: "SolCleanup charges a service fee on rewards, recovered rent and separately withdrawn stranded SOL. Inactive stake withdrawals are exempt. Swap fees apply once per sale. Network costs apply separately except for gasless cleanup. Token payouts can require a refundable account deposit. See Docs or Safety for current rates.",
   },
   {
     q: "Which wallets work?",

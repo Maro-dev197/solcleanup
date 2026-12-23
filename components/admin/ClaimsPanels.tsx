@@ -13,7 +13,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { BarChart3, Check, ExternalLink, Link2, Loader2, Pencil, Plus, Radio, Search, Trophy, X } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/Button";
-import { FEE_BPS, REFERRAL_SHARE_BPS, REFERRAL_SHARE_MAX_BPS, solscanAccount } from "@/lib/config";
+import { FEE_BPS, GASLESS_FEE_BPS, REFERRAL_SHARE_BPS, REFERRAL_SHARE_MAX_BPS, solscanAccount } from "@/lib/config";
 import { Bars, Card, Empty, Segmented, ago, int, short, sol } from "./parts";
 
 export type Range = "24h" | "7d" | "30d";
@@ -351,10 +351,10 @@ function toBps(text: string): number | null {
 /** Plain words for what a rate means: who gets what of the user's fee. */
 function Split({ bps }: { bps: number | null }) {
   if (bps === null) return <p className="text-12 text-danger">Pick a rate from 0% to {pct(REFERRAL_SHARE_MAX_BPS)}.</p>;
-  const ofRent = (FEE_BPS * bps) / 10_000 / 100;
+  const ofRent = (fee: number) => ((fee * bps) / 1_000_000).toLocaleString("en-US", { maximumFractionDigits: 4 });
   return (
     <p className="text-12 text-meta">
-      Users still pay {pct(FEE_BPS)}. This referrer gets {pct(bps)} of that fee ({ofRent.toLocaleString("en-US", { maximumFractionDigits: 3 })}% of the SOL claimed), you keep{" "}
+      The referrer gets {pct(bps)} of the fee. That’s {ofRent(FEE_BPS)}% of standard rent or {ofRent(GASLESS_FEE_BPS)}% of gasless rent. You keep{" "}
       {pct(10_000 - bps)}.{bps === 0 ? " 0% pauses the code: claims through it pay the whole fee to you." : ""}
     </p>
   );

@@ -1,9 +1,10 @@
 # SolCleanup
 
 SolCleanup finds the empty token accounts in a Solana wallet and closes them,
-so the SOL rent they hold goes back to the wallet. It is non-custodial: every
-transaction is built in your browser and signed by your own wallet, and the
-service fee is shown before you sign.
+so you can reclaim the SOL held as rent. You approve the transaction in
+your wallet. For gasless cleanup, a dedicated server fee payer also signs
+after verifying your approval. See the [fee schedule](https://solcleanup.xyz/docs#fees)
+for service charges and network costs.
 
 Live at **https://solcleanup.xyz**.
 
@@ -161,9 +162,10 @@ they succeed.
 
 - **3.5% of protocol rewards** in the original asset. No fee on inactive stake withdrawals.
 - **3.5% of stranded SOL** withdrawn separately, and **3% of swap proceeds**.
-- **3.5% of the rent each transaction returns** (`FEE_BPS = 350` in
+- **3.5% of rent recovered through standard cleanup** (`FEE_BPS = 350` in
   [`lib/config.ts`](lib/config.ts)), rounded down to the lamport.
-- No fee on compressed-NFT burns, which return no rent.
+- **5% of sponsored rent** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
+- No service fee on compressed-NFT burns, which return no rent.
 - Fee wallet:
   [`HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp`](https://solscan.io/account/HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp)
 - A share of the rent fee (25% by default) goes to the referrer in the
@@ -250,7 +252,7 @@ threshold in `VALUE_THRESHOLD_USD` in [`lib/config.ts`](lib/config.ts).
 Requirements: Node.js 20+.
 
 ```bash
-npm install
+npm ci
 cp .env.example .env.local
 npm run dev        # http://localhost:3000
 ```
@@ -278,8 +280,9 @@ layout dependency in JavaScript. Run `npm run test:security` after dependency up
 
 Only trust a proxy that overwrites its client IP header and prevents direct access
 to the origin. With no trusted proxy, requests share an anonymous rate limit.
-A configured proxy with a missing or invalid IP will cause a 403. Verify the host
-on a preview deployment before switching traffic.
+A missing or invalid IP behind a configured proxy blocks requests with a 403,
+except for public GET and HEAD requests on Netlify. Verify the host on a
+preview deployment before switching traffic.
 
 Without `NEXT_PUBLIC_RPC_URL`, development builds route RPC calls through
 `app/api/rpc`, a read/simulate/send allowlist proxy to the public RPC that
@@ -292,6 +295,12 @@ It checks the site origin, server RPC history, database tables and USDC,
 RAY and wSOL receiving accounts without signing or changing anything.
 Confirm the browser key allows the live domain in your RPC dashboard.
 The CLI cannot test browser origin restrictions or the host's settings.
+
+For a local check targeting Netlify, run `npm run check:release:netlify`.
+This models Netlify's proxy flag for the check only and rejects conflicting
+proxy settings. Leave `TRUSTED_PROXY_PLATFORM` unset on an unproxied dev
+server. Verify the actual proxy setting in Netlify and test the deployed
+routes separately.
 
 If a shared Helius browser URL rejects server history reads with HTTP 401 or
 403, the history reader retries public transaction lookups on Solana mainnet.
@@ -330,3 +339,18 @@ supabase/           database schema for referrals and rate limits
 ## License
 
 [MIT](LICENSE)
+
+## Optional gasless cleanup
+
+A connected wallet below 10,000 lamports can review up to eight eligible empty SPL Token or Token-2022 accounts. The owner signs the closes and receives rent less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Burns, swaps, rewards, wrapped SOL and accounts requiring harvest are excluded. Proceeds must cover the minimum wallet balance.
+
+1. Use a dedicated low-balance Solana fee payer. Keep its key separate from user, treasury and admin keys. Fund only the amount you are willing to spend on fees plus the account rent minimum.
+2. Netlify production builds read `NEXT_PUBLIC_SPONSOR_ADDRESS` from `netlify.toml`. When rotating the sponsor, update the public address there and in your local build environment. Set `GASLESS_SPONSOR_SECRET_KEY` as a production-only secret available to Functions. Use the dedicated sponsor's 64-byte Solana keypair encoded in Base58 or padded Base64. Never enter a recovery phrase. Keep the key out of chat, public variables, preview builds and online converters.
+3. Configure the dedicated server `RPC_URL`, Supabase credentials and the existing `hit_rate_limit` migration. Rebuild and verify that `GET /api/gasless` returns the expected public address. This checks configuration only. The review separately checks funding and simulates the transaction.
+4. Test with an empty account and a zero-balance wallet before enabling for users. Check the signature in Portfolio and the sponsor's balance. Removing the server key disables new sponsorships.
+
+The build disables sponsorship on Netlify outside the production context.
+Keep the secret out of preview environments even with this check. Code in a
+preview build can read secrets available to that build.
+
+The server verifies the owner's signature, reconstructs the close instructions from live accounts and checks simulated balance changes before signing and broadcasting. Reservations are limited to one per wallet per 120 seconds and 100 per shared fixed hour window. Each network fee is limited to 20,000 lamports (up to 0.002 SOL per window). A failed transaction can still cost the sponsor a network fee. Database errors block signing.

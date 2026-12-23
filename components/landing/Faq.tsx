@@ -72,6 +72,9 @@ export function Faq() {
           </p>
           <ul className="mt-6 space-y-1 text-14">
             <li>
+              <Link href="/docs#fees" className="inline-flex h-10 items-center text-hi underline underline-offset-4">See service fees in Docs</Link>
+            </li>
+            <li>
               <Link href="/docs" className="inline-flex h-10 items-center gap-2 rounded-md text-hi underline decoration-line-hover underline-offset-4 hover:decoration-mid">
                 Read how it works, step by step
               </Link>

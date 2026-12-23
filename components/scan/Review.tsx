@@ -17,6 +17,7 @@ import { approveSelection, requireCheck, ReviewError } from "@/lib/discover/tran
 import { claimReceipt, type ClaimReceipt } from "@/lib/discover/receipts";
 import { WalletProgressCard } from "@/components/app/ExecutingCard";
 import { BurnConfirm } from "@/components/app/BurnConfirm";
+import { ReviewScreen } from "@/components/app/ReviewScreen";
 import { SelectionPreview } from "./SelectionPreview";
 import { NetworkFeeLimit, useNetworkFeeReview } from "./NetworkFeeReview";
 
@@ -30,6 +31,10 @@ export function Review({ jobs, target, finish, onComplete }: {
   const { signTransaction, signAllTransactions, sendCreator } = claimMethods(adapter.wallet?.adapter, adapter);
   const [review, setReview] = useState<PreparedReview | null>(null);
   const { steps, skipped } = review ?? { steps: [], skipped: [] };
+  const [confirmation, setConfirmation] = useState("");
+  const core = steps[0]?.preview.action.kind === "core";
+  const burnPhrase = core ? "BURN " + steps[0]?.preview.action.closedAsset?.toBase58().slice(-4) : "";
+  const needsConfirmation = core && confirmation !== burnPhrase;
   const grouped = !!signAllTransactions && steps.length > 1;
   const directCreator = !!sendCreator && steps.length === 1 && !!steps[0]?.preview.action.pumpCreator;
   const estimatedFees = steps.reduce((sum, step) => sum + step.preview.fee, 0);
@@ -73,6 +78,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   }, [jobs, publicKey, matches, connection, retry, signTransaction, signAllTransactions, sendCreator]);
 
   function refresh() {
+    setConfirmation("");
     setReview(null);
     setPrepared(0);
     setError("");
@@ -80,7 +86,7 @@ export function Review({ jobs, target, finish, onComplete }: {
   }
 
   async function sign(confirmBurn = false) {
-    if (!matches || !publicKey || !steps.length || lock.current || confirmed.length || sent || error || (burns && !confirmBurn)) return;
+    if (needsConfirmation || !matches || !publicKey || !steps.length || lock.current || confirmed.length || sent || error || (burns && !confirmBurn)) return;
     lock.current = true;
     const confirmNetworkFee = beginFeeReview(directCreator ? undefined : estimatedFees);
 
@@ -201,7 +207,7 @@ export function Review({ jobs, target, finish, onComplete }: {
     steps.length ? plural(steps.length, "transaction") : plural(count, "selected item");
   if (burns && steps.length && !wrongWallet && !phase && !submitted && !error) {
     return (
-      <Modal open bare title="Burn tokens and claim" onClose={() => finish(false)}>
+      <ReviewScreen open bare title="Burn tokens and claim" onClose={() => finish(false)}>
         <BurnConfirm accounts={included.flatMap((job) => job.accounts ?? [])}
           onCancel={() => finish(false)} onConfirm={() => void sign(true)}
           summary={<>
@@ -209,17 +215,17 @@ export function Review({ jobs, target, finish, onComplete }: {
             <SelectionPreview grouped={grouped} steps={steps} compact />
             <NetworkFeeLimit estimate={estimatedFees} />
           </>} />
-      </Modal>
+      </ReviewScreen>
     );
   }
   return (
-    <Modal open wide title={title} onClose={() => finish(submitted)} dismissible={!phase}
+    <ReviewScreen open wide title={title} onClose={() => finish(submitted)} dismissible={!phase}
       description={shortAddress(target, 6) + " · " + status}
       actions={!phase && <>
         <Button variant="ghost" onClick={() => finish(submitted)}>{submitted ? "Rescan" : "Cancel"}</Button>
         {!wrongWallet && !submitted && !blocked && (error ? <Button onClick={refresh}>Review again</Button> :
-          <Button variant="primary" disabled={!steps.length || burns} onClick={() => void sign()}>
-            {count > 1 ? "Confirm selection" : steps[0]?.preview.action.expires ? "Swap and close" : "Confirm in wallet"}
+          <Button variant={core ? "danger" : "primary"} disabled={!steps.length || burns || needsConfirmation} onClick={() => void sign()}>
+            {core ? "Burn in wallet" : count > 1 ? "Confirm selection" : steps[0]?.preview.action.expires ? "Swap and close" : "Confirm in wallet"}
           </Button>)}
       </>}>
       {wrongWallet ? <p className="text-14 text-warn">Close this review and reconnect the scanned wallet.</p>
@@ -227,6 +233,13 @@ export function Review({ jobs, target, finish, onComplete }: {
         : <>
           {excluded}
           <SelectionPreview grouped={grouped} steps={steps} />
+          {core && <label className="mt-3 block text-14 text-warn">
+            This permanently destroys the NFT and access to assets it controls. Check its address and value.
+            Type <strong className="select-all font-mono">{burnPhrase}</strong> to continue.
+            <input className="mt-2 block w-full rounded-lg border border-line bg-raised px-3 py-2 font-mono text-hi"
+              autoComplete="off" autoCapitalize="off" spellCheck={false} value={confirmation}
+              onChange={e => setConfirmation(e.target.value)} />
+          </label>}
           {directCreator ? <p className="mt-2 text-12 text-mid">
             Check the final network fee in Solflare. Approving sends this claim immediately.
           </p> : <NetworkFeeLimit estimate={estimatedFees} />}
@@ -235,6 +248,6 @@ export function Review({ jobs, target, finish, onComplete }: {
         <a key={sig} className="mt-3 flex items-center gap-1 text-14 text-accent-ink" href={solscanTx(sig)} target="_blank" rel="noopener noreferrer">Confirmed {i + 1} · {shortAddress(sig)} <ArrowUpRight size={14} /></a>
       ))}
       {sent && <a className="mt-3 block text-14 text-accent-ink" href={solscanTx(sent)} target="_blank" rel="noopener noreferrer">Check submitted transaction ↗</a>}
-    </Modal>
+    </ReviewScreen>
   );
 }

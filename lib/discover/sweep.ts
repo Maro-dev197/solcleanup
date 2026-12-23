@@ -174,9 +174,12 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
       ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],
       ["Token mint", a.mint], ["Source to close", shortAddress(a.address)],
       ["Quoted swap", sol(out)], ["Minimum swap · 0.5% slippage", sol(minimum)],
-      ["Swap fee · " + SWAP_PERCENT_LABEL, nativeFee ? sol(swapFee) + " on minimum" : "Included by Jupiter"],
-      ["Account rent", sol(a.lamports)], ["Rent fee · " + FEE_PERCENT_LABEL, sol(rentFee)],
+      ["Account rent", sol(a.lamports)],
       ["Temporary deposit · returned", sol(deposit)],
+    ],
+    feeDetails: [
+      ["Swap fee · " + SWAP_PERCENT_LABEL, nativeFee ? sol(swapFee) + " on minimum" : "Included by Jupiter"],
+      ["Rent fee · " + FEE_PERCENT_LABEL, sol(rentFee)],
     ],
   };
 }

@@ -1,0 +1,4 @@
+# Public address only. GASLESS_SPONSOR_SECRET_KEY belongs in the
+# production Functions secret store and must never be added here.
+[context.production.environment]
+  NEXT_PUBLIC_SPONSOR_ADDRESS = "8oMtVgyq1G5fgzdtoLsJibHoy8xUjYHGQFy1x8oev6Jy"

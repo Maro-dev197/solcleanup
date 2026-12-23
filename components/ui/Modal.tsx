@@ -19,11 +19,13 @@ interface ModalProps {
   /** When false, Escape/backdrop do nothing (e.g. while a transaction is in flight). */
   dismissible?: boolean;
   wide?: boolean;
+  /** Present the dialog as a separate screen with an opaque background. */
+  standalone?: boolean;
   /** Children draw the whole panel (own heading, padding, surface); the title becomes the dialog's accessible name. */
   bare?: boolean;
 }
 
-export function Modal({ open, onClose, title, description, children, actions, dismissible = true, wide = false, bare = false }: ModalProps) {
+export function Modal({ open, onClose, title, description, children, actions, dismissible = true, wide = false, bare = false, standalone = false }: ModalProps) {
   const reduce = useReducedMotion();
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -74,7 +76,9 @@ export function Modal({ open, onClose, title, description, children, actions, di
           transition={{ duration: 0.2 }}
         >
           <div
-            className="absolute inset-0 bg-[rgb(var(--shadow-ink)/0.45)] backdrop-blur-sm"
+            className={standalone
+              ? "absolute inset-0 bg-base bg-[radial-gradient(ellipse_at_top,rgb(100_149_237/0.15),transparent_70%)]"
+              : "absolute inset-0 bg-[rgb(var(--shadow-ink)/0.45)] backdrop-blur-sm"}
             onClick={() => dismissible && onClose?.()}
             aria-hidden
           />

@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { pageMetadata } from "@/lib/seo";
-import { FEE_PERCENT_LABEL } from "@/lib/config";
 import { SITE_NAME, SITE_URL } from "@/lib/site";
 import { JsonLd } from "@/components/seo/JsonLd";
 import { Footer } from "@/components/site/Footer";
@@ -10,7 +9,7 @@ export const metadata: Metadata = pageMetadata({
   title: "SolCleanup · Close empty Solana token accounts and reclaim SOL rent",
   absoluteTitle: true,
   description:
-    "Close the empty token accounts in your Solana wallet and get back the SOL rent each one holds. Non-custodial, simulated before you sign, fee shown up front.",
+    "Close empty Solana token accounts and reclaim their SOL rent. Check your estimated return after service fees before signing in your wallet.",
   path: "/",
 });
 
@@ -27,7 +26,8 @@ const APP_JSON_LD = {
     "@type": "Offer",
     price: "0",
     priceCurrency: "USD",
-    description: `No upfront cost. A ${FEE_PERCENT_LABEL} service fee is taken from the SOL rent reclaimed, inside the same transaction.`,
+    description: "Scanning is free. Service fees apply to successful recoveries. See Docs for rates.",
+    url: `${SITE_URL}/docs#fees`,
   },
   publisher: { "@id": `${SITE_URL}/#organization` },
 };

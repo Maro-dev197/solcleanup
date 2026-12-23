@@ -1,0 +1,204 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import bs58 from "bs58";
+import { ed25519 } from "@noble/curves/ed25519";
+import { type Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
+import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../lib/config";
+import { MAX_SPONSORED, prepareGasless, sponsorable } from "../lib/gasless";
+import { feeFor, type ScannedAccount } from "../lib/scan";
+import { gaslessQuote } from "../lib/cleanup";
+import { parseSponsorKey, submitGasless } from "../lib/server/gasless";
+import { confirmedChange } from "../lib/discover/receipts";
+import { readClaim } from "../lib/portfolioActivity";
+import { toRow } from "../lib/server/claimSync";
+
+const key = () => Keypair.generate().publicKey;
+test("sponsor accepts a matching Base58 wallet export or padded Base64 keypair", () => {
+  const sponsor = Keypair.generate();
+  const address = sponsor.publicKey.toBase58();
+  for (const raw of [bs58.encode(sponsor.secretKey), Buffer.from(sponsor.secretKey).toString("base64")]) {
+    assert.ok(parseSponsorKey(raw, address)?.publicKey.equals(sponsor.publicKey));
+    assert.ok(parseSponsorKey(raw, key().toBase58()) === null);
+  }
+});
+
+test("sponsor rejects public addresses, malformed exports and inconsistent keypairs", () => {
+  const sponsor = Keypair.generate();
+  const address = sponsor.publicKey.toBase58();
+  const bad = sponsor.secretKey.slice();
+  bad[0] = bad[0]! ^ 1;
+  const base64 = Buffer.from(sponsor.secretKey).toString("base64");
+  for (const raw of [address, "", "x".repeat(89), "0".repeat(88), base64.slice(0, -2),
+    bs58.encode(bad), Buffer.from(bad).toString("base64"), bs58.encode(bad.slice(0, 32))]) {
+    assert.ok(parseSponsorKey(raw, address) === null);
+  }
+});
+
+const system = (lamports: number) => ({ lamports, data: Buffer.alloc(0), owner: SystemProgram.programId });
+function fixture(count = 1) {
+  const owner = Keypair.generate(), sponsor = Keypair.generate();
+  const accounts = Array.from({length: count}, () => key().toBase58());
+  const sources = accounts.map((_, i) => {
+    const data = Buffer.alloc(165);
+    key().toBuffer().copy(data);
+    owner.publicKey.toBuffer().copy(data, 32);
+    data[108] = 1;
+    return { data, owner: new PublicKey(i % 2 ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID), lamports: 2_039_280 };
+  });
+  const state = { payer: system(5_000_000), wallet: null as ReturnType<typeof system> | null,
+    cost: 11800, mismatch: 0, sent: [] as VersionedTransaction[], share: 0 };
+  const gross = count * 2_039_280, fee = Math.floor(gross / 20), net = gross - fee;
+  const rpc = {
+    getMultipleAccountsInfoAndContext: async () => ({ context: {slot: 1},
+      value: [state.wallet, state.payer, system(4_000_000), ...sources, ...(state.share ? [system(1_000_000)] : [])] }),
+    getMinimumBalanceForRentExemption: async () => 890880,
+    getFeeForMessage: async () => ({ value: state.cost }),
+    getLatestBlockhash: async () => ({ blockhash: key().toBase58() }),
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 15000, accounts: [
+      system(net + state.mismatch), system(state.payer.lamports - state.cost), system(4_000_000 + fee - state.share),
+      ...sources.map(() => null), ...(state.share ? [system(1_000_000 + state.share)] : []),
+    ] } }),
+    sendRawTransaction: async (raw: Uint8Array) => state.sent.push(VersionedTransaction.deserialize(raw)),
+  } as unknown as Connection;
+  const prepare = () => prepareGasless(rpc, sponsor.publicKey, owner.publicKey, accounts, null);
+  const submit = (tx: VersionedTransaction, allow = true) => submitGasless(rpc, sponsor, {
+    accounts, transaction: Buffer.from(tx.serialize()).toString("base64"),
+  }, async () => allow);
+  return { owner, sponsor, accounts, state, rpc, sources, prepare, submit, net, fee };
+}
+
+test("sponsored closes charge 5% once, standard closes stay at 3.5%, and stale quotes are rejected", async () => {
+  const f = fixture();
+  const plan = await f.prepare();
+  assert.equal(plan.fee, 101_964);
+  assert.equal(plan.net, 1_937_316);
+  assert.deepEqual(gaslessQuote(2_039_299), { fee: 101_964, net: 1_937_335 });
+  assert.equal(feeFor(plan.gross), 71_374);
+  const transfer = plan.tx.message.compiledInstructions.at(-1)!;
+  assert.equal(Buffer.from(transfer.data).readBigUInt64LE(4), 101_964n);
+  const old = Buffer.from(transfer.data);
+  old.writeBigUInt64LE(BigInt(feeFor(plan.gross)), 4);
+  transfer.data.set(old);
+  plan.tx.sign([f.owner]);
+  await assert.rejects(f.submit(plan.tx), /changed the cleanup/);
+  assert.equal(f.state.sent.length, 0);
+});
+
+test("gasless closes mixed token programs with two signatures and no network cost for the owner", async () => {
+  const f = fixture(MAX_SPONSORED);
+  const plan = await f.prepare();
+  assert.equal(plan.net, f.net);
+  assert.equal(plan.tx.message.header.numRequiredSignatures, 2);
+  assert.equal(plan.tx.message.staticAccountKeys[0]!.toBase58(), f.sponsor.publicKey.toBase58());
+  assert.equal(plan.tx.message.staticAccountKeys[1]!.toBase58(), f.owner.publicKey.toBase58());
+  assert.equal(plan.tx.message.compiledInstructions.length, MAX_SPONSORED + 3);
+  plan.tx.sign([f.owner]);
+  const response = await f.submit(plan.tx);
+  assert.deepEqual(Object.keys(response), ["signature"]);
+  assert.equal(f.state.sent.length, 1);
+  const sent = f.state.sent[0]!;
+  for (const [i, signer] of [f.sponsor, f.owner].entries()) {
+    assert.ok(ed25519.verify(sent.signatures[i]!, sent.message.serialize(), signer.publicKey.toBytes()));
+  }
+});
+
+test("no broadcast for unsigned requests, changed closes, fee changes, or an instruction touching the sponsor", async () => {
+  const f = fixture();
+  await assert.rejects(f.submit((await f.prepare()).tx));
+  for (const change of ["close", "recipient", "sponsor", "price", "extra"]) {
+    const { tx } = await f.prepare();
+    const ix = tx.message.compiledInstructions;
+    if (change === "close") ix[2]!.data[0] = 8;
+    if (change === "recipient") ix[3]!.accountKeyIndexes[1] = 1;
+    if (change === "sponsor") ix[3]!.accountKeyIndexes[0] = 0;
+    if (change === "price") ix[1]!.data[5] = 1;
+    if (change === "extra") ix.push(ix[3]!);
+    tx.sign([f.owner]);
+    await assert.rejects(f.submit(tx));
+  }
+  assert.equal(f.state.sent.length, 0);
+});
+
+test("server rechecks eligibility, fee, simulated return and shared reservations after wallet approval", async () => {
+  for (const change of ["funded", "owner", "balance", "authority", "frozen", "shortfall", "cost", "return", "budget", "duplicate"]) {
+    const f = fixture();
+    const { tx } = await f.prepare();
+    tx.sign([f.owner]);
+    const data = f.sources[0]!.data;
+    if (change === "funded") f.state.wallet = system(1_000_000);
+    if (change === "owner") key().toBuffer().copy(data, 32);
+    if (change === "balance") data.writeBigUInt64LE(1n, 64);
+    if (change === "authority") { data.writeUInt32LE(1, 129); key().toBuffer().copy(data, 133); }
+    if (change === "frozen") data[108] = 2;
+    if (change === "shortfall") f.state.payer = system(900000);
+    if (change === "cost") f.state.cost = 20001;
+    if (change === "return") f.state.mismatch = -1;
+    if (change === "duplicate") f.accounts.push(f.accounts[0]!);
+    await assert.rejects(f.submit(tx, change !== "budget"), change);
+    assert.equal(f.state.sent.length, 0);
+  }
+});
+
+test("insufficient rent, too many accounts and unsupported selections are excluded", async () => {
+  const f = fixture();
+  f.sources[0]!.lamports = 770000;
+  await assert.rejects(f.prepare(), /minimum wallet/);
+  await assert.rejects(fixture(MAX_SPONSORED + 1).prepare());
+  const row = { kind: "token", programId: TOKEN_PROGRAM_ID, mint: key().toBase58(),
+    status: "empty", amountRaw: "0", uiAmount: 0, closable: true } as ScannedAccount;
+  assert.ok(sponsorable(row));
+  for (const patch of [{ status: "protected" }, { kind: "nft" }, { kind: "pump" }, { mint: WSOL_MINT },
+    { harvest: true }, { burn: true }, { closable: false }, { amountRaw: "1" }]) {
+    assert.ok(!sponsorable({ ...row, ...patch } as ScannedAccount));
+  }
+});
+
+test("referrals split the same service fee without charging the owner extra", async () => {
+  const f = fixture();
+  f.state.share = Math.floor(f.fee / 4);
+  const plan = await prepareGasless(f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts,
+    { wallet: key().toBase58(), shareBps: 2500 });
+  assert.equal(plan.net, f.net);
+  assert.equal(plan.referralFee, f.state.share);
+});
+
+test("portfolio, receipts and admin attribute sponsored rent to the owner", () => {
+  const f = fixture();
+  const owner = f.owner.publicKey.toBase58();
+  const tx = { blockTime: 1234, meta: { err: null, preBalances: [5000000, 0], postBalances: [4988200, f.net] },
+    transaction: { signatures: ["sig", "owner"], message: {
+      accountKeys: [f.sponsor, f.owner].map(k => ({ pubkey: k.publicKey, signer: true, writable: true })),
+      instructions: [
+        { programId: new PublicKey(TOKEN_PROGRAM_ID), program: "spl-token",
+          parsed: { type: "closeAccount", info: { owner, destination: owner } } },
+        { programId: SystemProgram.programId, program: "system",
+          parsed: { type: "transfer", info: { source: owner, destination: FEE_WALLET, lamports: f.fee } } },
+      ],
+    } } } as unknown as ParsedTransactionWithMeta;
+  assert.equal(confirmedChange(tx, owner, "sig"), f.net);
+  assert.equal(readClaim(owner, "sig", tx)?.receivedLamports, f.net);
+  assert.equal(readClaim(f.sponsor.publicKey.toBase58(), "sig", tx), null);
+  assert.equal(toRow("sig", 1, tx).wallet, owner);
+  assert.equal(toRow("sig", 1, tx).net_lamports, f.net);
+});
+
+test("sponsorship off by default, cross-origin requests refused and missing shared budget prevents broadcast", async () => {
+  const { GET, POST } = await import("../app/api/gasless/route");
+  delete process.env.GASLESS_SPONSOR_SECRET_KEY;
+  delete process.env.SUPABASE_SECRET_KEY;
+  const response = GET();
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { sponsor: null });
+  const request = (origin: string) => new Request("https://example.org/api/gasless", {
+    method: "POST", headers: { origin, "content-type": "application/json" }, body: "{}",
+  });
+  assert.equal((await POST(request("https://other.example.org"))).status, 403);
+  assert.equal((await POST(request("https://example.org"))).status, 503);
+  const f = fixture();
+  const { tx } = await f.prepare();
+  tx.sign([f.owner]);
+  await assert.rejects(submitGasless(f.rpc, f.sponsor, {
+    accounts: f.accounts, transaction: Buffer.from(tx.serialize()).toString("base64"),
+  }), /busy/);
+  assert.equal(f.state.sent.length, 0);
+});

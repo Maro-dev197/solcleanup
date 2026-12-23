@@ -1,8 +1,31 @@
-import { type Connection, PublicKey } from "@solana/web3.js";
+import { type Connection, PublicKey, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import { WSOL_MINT } from "../config";
-import { accumulatorAddress, PUMP_PROGRAMS, validateAccumulator } from "../pump";
+import { accumulatorAddress, blankPumpAccumulator, nativeCashbackInstruction, PUMP_PROGRAM_ID, PUMP_PROGRAMS, validateAccumulator } from "../pump";
 import { keyAt, type Result, tokenBalances, type TokenBalance, u64, units, USDC } from "./balances";
+
+// For an unset user field, verify a native payout using the exact program
+// instruction and the wallet-derived PDA. No close, fee transfer or signature.
+async function verifyBlankCashback(connection: Connection, owner: PublicKey, reserve: number, amount: number) {
+  const pda = accumulatorAddress(owner, PUMP_PROGRAM_ID);
+  const [{ blockhash }, balance] = await Promise.all([
+    connection.getLatestBlockhash("confirmed"), connection.getBalance(owner, "confirmed"),
+  ]);
+  const message = new TransactionMessage({ payerKey: owner, recentBlockhash: blockhash,
+    instructions: [nativeCashbackInstruction(owner)] }).compileToV0Message();
+  const [fee, simulation] = await Promise.all([
+    connection.getFeeForMessage(message, "confirmed"),
+    connection.simulateTransaction(new VersionedTransaction(message), {
+      commitment: "confirmed", sigVerify: false,
+      accounts: { encoding: "base64", addresses: [owner.toBase58(), pda.toBase58()] },
+    }),
+  ]);
+  const [recipient, source] = simulation.value.accounts ?? [];
+  if (simulation.value.err || !recipient || !source || source.owner !== PUMP_PROGRAM_ID ||
+      source.lamports !== reserve || fee.value === null || !Number.isSafeInteger(fee.value) || fee.value < 0 ||
+      !Number.isSafeInteger(balance) || !Number.isSafeInteger(recipient.lamports) ||
+      recipient.lamports - balance + fee.value !== amount) throw new Error("Unverified Pump.fun cashback");
+}
 
 // https://github.com/pump-fun/pump-public-docs/blob/main/docs/PUMP_CASHBACK_README.md
 export async function pumpBalances(connection: Connection, owner: PublicKey, swap: boolean): Promise<Result> {
@@ -16,21 +39,28 @@ export async function pumpBalances(connection: Connection, owner: PublicKey, swa
   const result: Result = { items: [] };
   if (!info) return result;
   const data = Buffer.from(info.data);
-  if (validateAccumulator(data, info.owner.toBase58(), owner, program)) throw new Error("Invalid accumulator");
+  const blank = !swap && blankPumpAccumulator(data, info.owner.toBase58());
+  if (info.executable || (!blank && validateAccumulator(data, info.owner.toBase58(), owner, program)))
+    throw new Error("Invalid accumulator");
 
   // Earned/claimed counters are historical. Only count funds actually held above rent or in the ATA.
   if (!swap) {
     const rent = await connection.getMinimumBalanceForRentExemption(data.length, "confirmed").catch(() => 0);
-    if (!(rent > 0) || !Number.isSafeInteger(info.lamports)) result.warning = "Couldn’t verify the SOL above the rent reserve.";
-    else if (info.lamports > rent)
-      result.items.push({ label: "Cashback", account, lamports: BigInt(info.lamports - rent), amount: units(BigInt(info.lamports - rent), 9) + " SOL" });
+    if (!Number.isSafeInteger(rent) || rent <= 0 || !Number.isSafeInteger(info.lamports) || info.lamports < rent)
+      result.warning = "Couldn’t verify the SOL above the rent reserve.";
+    else if (info.lamports > rent) {
+      const amount = info.lamports - rent;
+      if (blank) await verifyBlankCashback(connection, owner, rent, amount);
+      result.items.push({ label: "Cashback", account, lamports: BigInt(amount), amount: units(BigInt(amount), 9) + " SOL" });
+    }
   }
   const tokens: TokenBalance[] = [];
   if (token) {
     const balance = unpackAccount(ata, token);
     if (!balance.owner.equals(user) || !balance.mint.equals(mint) || !balance.isInitialized || balance.isFrozen)
       throw new Error("Invalid cashback account");
-    if (balance.amount > 0n) tokens.push({ label: "Cashback", raw: balance.amount, account: ata.toBase58(), mint: mint.toBase58() });
+    if (balance.amount > 0n && blank) result.warning = "Couldn’t verify the USDC cashback recipient.";
+    else if (balance.amount > 0n) tokens.push({ label: "Cashback", raw: balance.amount, account: ata.toBase58(), mint: mint.toBase58() });
   }
   const raw = u64(data, 41);
   if (raw > 0n) {

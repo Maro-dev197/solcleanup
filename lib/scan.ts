@@ -31,7 +31,7 @@ import {
   VALUE_THRESHOLD_USD,
   WSOL_MINT,
 } from "./config";
-import { eligible, mustPreserve } from "./cleanup";
+import { eligible, protectedDomain, mustPreserve } from "./cleanup";
 import { LP_MINT_AUTHORITIES, LP_NAME_PATTERNS, LST_MINTS } from "./protected";
 import { fetchPrices, fetchTokenMeta, type TokenMeta } from "./market";
 import { fetchNftInfo, TokenStandard, type NftInfo, type RentSource } from "./nft";
@@ -522,6 +522,12 @@ export async function scanWallet(
 
   // Preserve the Burn filter as an entry point, but route priced balances to swap review.
   for (const account of accounts) {
+    if (protectedDomain(account)) {
+      account.status = "protected";
+      account.burn = account.closable = account.swapCandidate = false;
+      account.reasons = ["Protected .sol domain"];
+      continue;
+    }
     if (!mustPreserve(account) || !account.closable) continue;
     if (eligible(account)) {
       account.burn = false;

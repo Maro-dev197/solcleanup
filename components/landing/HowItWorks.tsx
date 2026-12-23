@@ -39,6 +39,7 @@ function Step({ index, active, selected, toggle }: {
           </li>
         ))}
       </ul>
+      {s.id === "review" && <a href="/docs#fees" className="mt-4 inline-block text-14 text-accent-ink underline lg:ml-11">See service fees in Docs</a>}
     </section>
   );
 }

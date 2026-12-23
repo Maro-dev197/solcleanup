@@ -6,6 +6,7 @@
  * It holds no keys, forwards only read methods plus simulation/sending of
  * already-signed transactions, and returns 404 in production builds.
  */
+import { programs, SNS_REGISTRY, SNS_ROOT, SNS_TOKENIZER } from "@/lib/assetPrograms";
 import { dlmmId, farms, kaminoId, positionV2 } from "@/lib/discover/programs";
 import { NextResponse } from "next/server";
 
@@ -42,6 +43,23 @@ export async function POST(req: Request) {
     if (method === "getProgramAccounts") {
       const program = c.params?.[0];
       const filters = c.params?.[1]?.filters;
+      const last = Array.isArray(filters) ? filters.at(-1)?.memcmp : null;
+      if (typeof last?.bytes === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(last.bytes) &&
+          (!last.encoding || last.encoding === "base58")) {
+        const tag = filters[0]?.memcmp;
+        const second = filters[1]?.memcmp;
+        if (filters.length === 2) {
+          if ((program === programs.OpenBook || program === programs["Serum v3"]) &&
+              filters[0]?.dataSize === 3228 && last.offset === 45) continue;
+          if (program === programs["Metaplex Core"] && tag?.offset === 0 && tag.bytes === "2" && last.offset === 1) continue;
+          if (program === SNS_REGISTRY && tag?.offset === 0 && tag.bytes === SNS_ROOT && last.offset === 32) continue;
+        }
+        if (filters.length === 3 && second?.offset === 0) {
+          if (program === programs["OpenBook v2"] && filters[0]?.dataSize === 1264 &&
+              second.bytes === "jnBbrPioefN" && last.offset === 8) continue;
+          if (program === SNS_TOKENIZER && filters[0]?.dataSize === 98 && second.bytes === "3" && last.offset === 66) continue;
+        }
+      }
       const match = filters?.[1]?.memcmp;
       if (Array.isArray(filters) && filters.length === 2 && typeof match?.bytes === "string" &&
           /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(match.bytes)) {

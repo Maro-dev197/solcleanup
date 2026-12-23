@@ -135,7 +135,12 @@ export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, s
                       checked={isSelected}
                       disabled={disabled || !a.closable}
                       onChange={() => onToggle(a.address)}
-                      aria-label={swap ? `Select ${label} to swap to SOL and close` : a.status === "protected" && a.closable ? `Select ${label} to burn and close (protected: ${a.reasons.join(", ")})` : a.burn ? `Select ${label} to burn the dust and close` : a.closable ? `Select ${label} account for closing` : `${label} — cannot be closed: ${a.reasons.join(", ")}`}
+                      aria-label={!a.closable ? `${label} — cannot be closed: ${a.reasons.join(", ")}`
+                        : swap ? `Select ${label} to swap to SOL and close`
+                        : !a.burn ? `Select ${label} account for closing`
+                        : a.kind === "cnft" ? `Select ${label} to burn without a rent refund`
+                        : a.status === "protected" ? `Select ${label} to burn and close (protected: ${a.reasons.join(", ")})`
+                        : `Select ${label} to burn the dust and close`}
                     />
                   </td>
                   <td className="px-3 py-1.5">
@@ -192,7 +197,7 @@ export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, s
                   <td className={`px-3 text-right font-mono tnum ${a.closable ? "text-hi" : "text-meta"}`}>{a.kind === "pump" ? (a.closable ? String(a.lamports / 1e9) : "—") : formatSol(a.lamports, 5)}</td>
                   <td className="hidden px-3 pr-4 sm:table-cell">
                     {swap ? <span className="inline-flex items-center gap-2 text-12 font-medium text-accent-ink"><span className="size-1.5 rounded-full bg-accent" />Swap to SOL</span>
-                      : <StatusBadge status={a.status} frozen={frozen} closable={a.closable} />}
+                      : <StatusBadge status={a.status} frozen={frozen} closable={a.closable} burn={a.burn} />}
                     {!swap && a.status !== "empty" && a.reasons[0] && (
                       <p className="max-w-[220px] truncate text-12 text-meta" title={a.reasons.join(" · ")}>
                         {a.reasons[0]}

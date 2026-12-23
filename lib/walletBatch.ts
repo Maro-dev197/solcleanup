@@ -153,7 +153,7 @@ type WalletChange = { priorityDelta: bigint; changedLimit?: number; refreshedBlo
 
 // Normalize only private copies. Every application instruction, signer,
 // destination, privilege and lookup must still match the reviewed transaction.
-function walletDifference(original: Buffer, signed: VersionedTransaction): WalletChange | undefined {
+export function walletDifference(original: Buffer, signed: VersionedTransaction): WalletChange | undefined {
   if (signed.version !== 0 || original[0] !== 0x80) return;
   const expected = MessageV0.deserialize(original);
   const actual = MessageV0.deserialize(signed.message.serialize());

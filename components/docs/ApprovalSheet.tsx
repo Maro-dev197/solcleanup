@@ -11,7 +11,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { AnimatedNumber } from "@/components/ui/AnimatedNumber";
 import { LogoMark } from "@/components/ui/Logo";
 
-export type SectionId = "read" | "close" | "rewards" | "stranded" | "sweep" | "checks" | "anatomy" | "fees" | "privacy";
+export type SectionId = "read" | "close" | "gasless" | "assets" | "rewards" | "stranded" | "sweep" | "checks" | "anatomy" | "fees" | "privacy";
 
 export type SheetRow = {
   id: string;
