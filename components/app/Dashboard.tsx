@@ -297,7 +297,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const hasActions = recoveries.length > 0 || hasTableActions(accounts, claims);
   const hasSelection = !!recovery || selection.closable + chosen.length > 0;
   const slideLabel = !hasSelection ? "Select accounts to claim"
-    : rewardPlan ? gap ? "Slide to check eligibility" : "Slide to review gasless claim"
+    : rewardPlan ? "Slide to review gasless claim"
     : gaslessReady ? "Slide to review gasless cleanup"
     : recovery ? "Slide to review recovery"
     : demo ? `Slide to claim ${formatSol(estimatedSol)} SOL`
@@ -339,6 +339,9 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const onSort = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "token" ? "asc" : "desc" }));
 
   const busy = !!gasless || !!demo?.busy || !!review || (close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error");
+  const sliderKey = useMemo(() => ({ owner, selected, gaslessReady, status: close.state.status, swapCount }),
+    [owner, selected, gaslessReady, close.state.status, swapCount]);
+  const reviewDisabled = (!demo && !canSign) || !hasSelection || busy || insufficientSol || overLimit;
   function reviewRecovery(item: Recovery) {
     if (recoveryBlocked || !canSign || busy || result?.owner !== owner) return;
     if (offerGasless) return setGasless(item);
@@ -736,13 +739,19 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                   </p>
                 )}
               </div>
-              <SlideToConfirm
-                className="w-full sm:w-[340px]"
-                label={slideLabel}
-                disabled={(!demo && !canSign) || !hasSelection || busy || insufficientSol || overLimit}
-                resetKey={`${recovery?.address ?? ""}-${gaslessReady}-${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
-                onConfirm={reviewSelected}
-              />
+              {gap > 0 ? (
+                <Button size="lg" className="w-full sm:w-[340px]" disabled={reviewDisabled} onClick={reviewSelected}>
+                  Check eligibility
+                </Button>
+              ) : (
+                <SlideToConfirm
+                  className="w-full sm:w-[340px]"
+                  label={slideLabel}
+                  disabled={reviewDisabled}
+                  resetKey={sliderKey}
+                  onConfirm={reviewSelected}
+                />
+              )}
             </div>
           </motion.div>
         )}

@@ -2,7 +2,7 @@
 
 import { animate, motion, useMotionValue, useTransform } from "framer-motion";
 import { Check, ChevronsRight } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import styles from "./SlideToConfirm.module.css";
 
 const HEIGHT = 56;
@@ -51,7 +51,7 @@ export function SlideToConfirm({
 }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
-  const drag = useRef<{ id: number; start: number; range: number } | null>(null);
+  const drag = useRef<{ id: number; start: number; range: number; events: AbortController } | null>(null);
   const heldKey = useRef<string | null>(null);
   const locked = useRef(false);
   const timer = useRef<number | undefined>(undefined);
@@ -86,12 +86,20 @@ export function SlideToConfirm({
     return () => media.removeEventListener("change", update);
   }, []);
 
+  function endDrag() {
+    const pointer = drag.current;
+    drag.current = null;
+    if (!pointer) return;
+    pointer.events.abort();
+    if (button.current?.hasPointerCapture(pointer.id)) button.current.releasePointerCapture(pointer.id);
+  }
+
   useLayoutEffect(() => {
     const el = root.current!;
     const measure = () => {
       const next = Math.max(0, el.clientWidth - HEIGHT);
       if (drag.current && next !== drag.current.range) {
-        drag.current = null;
+        endDrag();
         setHeld(false);
         progress.jump(0);
       }
@@ -113,19 +121,15 @@ export function SlideToConfirm({
       window.clearTimeout(timer.current);
       progress.stop();
       heldKey.current = null;
-      const pointer = drag.current;
-      drag.current = null;
-      if (pointer && button.current?.hasPointerCapture(pointer.id)) button.current.releasePointerCapture(pointer.id);
+      endDrag();
     };
   }, [disabled, resetKey, label, progress]);
 
   function cancel() {
     if (locked.current) return;
-    const pointer = drag.current;
-    drag.current = null;
+    endDrag();
     heldKey.current = null;
     setHeld(false);
-    if (pointer && button.current?.hasPointerCapture(pointer.id)) button.current.releasePointerCapture(pointer.id);
     if (reduce) progress.jump(0);
     else void animate(progress, 0, { type: "spring", stiffness: 435, damping: 30, velocity: 0 });
   }
@@ -144,25 +148,34 @@ export function SlideToConfirm({
     }
   }
 
-  function begin(e: PointerEvent<HTMLButtonElement>) {
+  function begin(e: ReactPointerEvent<HTMLButtonElement>) {
     if (disabled || locked.current || drag.current || heldKey.current || !e.isPrimary || e.button !== 0) return;
     const distance = range.get();
     if (distance <= 0) return;
     progress.stop();
     e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { id: e.pointerId, start: e.clientX - x.get(), range: distance };
+    const events = new AbortController();
+    drag.current = { id: e.pointerId, start: e.clientX - x.get(), range: distance, events };
+    // Catch releases outside the moving thumb, including when another handler
+    // stops propagation before React receives the event. Never finish on cancel.
+    const options = { capture: true, signal: events.signal };
+    window.addEventListener("pointerup", release, options);
+    window.addEventListener("pointercancel", event => {
+      if (event.pointerId === drag.current?.id) cancel();
+    }, options);
+    window.addEventListener("blur", cancel, { signal: events.signal });
     setHeld(true);
   }
 
-  function move(e: PointerEvent<HTMLButtonElement>) {
+  function move(e: Pick<PointerEvent, "pointerId" | "clientX">) {
     const pointer = drag.current;
     if (pointer?.id === e.pointerId) progress.set(clamp((e.clientX - pointer.start) / pointer.range));
   }
 
-  function release(e: PointerEvent<HTMLButtonElement>) {
+  function release(e: PointerEvent) {
     if (drag.current?.id !== e.pointerId) return;
     move(e);
-    drag.current = null;
+    endDrag();
     if (progress.get() >= THRESHOLD) complete();
     else cancel();
   }
@@ -183,8 +196,7 @@ export function SlideToConfirm({
       {track(false)}
       <motion.button type="button" ref={button} aria-label={label} disabled={disabled} aria-disabled={disabled || done}
         className={styles.thumb} style={{ x }}
-        onPointerDown={begin} onPointerMove={move} onPointerUp={release}
-        onPointerCancel={e => { if (drag.current?.id === e.pointerId) cancel(); }}
+        onPointerDown={begin} onPointerMove={move}
         onLostPointerCapture={e => { if (drag.current?.id === e.pointerId) cancel(); }}
         onBlur={cancel}
         onKeyDown={e => {

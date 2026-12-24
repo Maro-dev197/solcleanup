@@ -61,7 +61,7 @@
   height: 50px;
   border-radius: 50%;
   cursor: grab;
-  touch-action: pan-y pinch-zoom;
+  touch-action: pinch-zoom;
   -webkit-tap-highlight-color: transparent;
   padding: 0;
   background: transparent;

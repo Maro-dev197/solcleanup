@@ -15,7 +15,7 @@ import { units } from "@/lib/discover/balances";
 import type { ClaimReceipt } from "@/lib/discover/receipts";
 import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
-import { type RewardSelection, check, GaslessError, prepareGasless, verifyGaslessMessage, verifyPartial } from "@/lib/gasless";
+import { type RewardSelection, check, rewardShortfall, GaslessError, prepareGasless, verifyGaslessMessage, verifyPartial } from "@/lib/gasless";
 import { rememberActivity } from "@/lib/portfolioSession";
 import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib/referral";
 import type { ScannedAccount } from "@/lib/scan";
@@ -47,10 +47,38 @@ async function waitForConfirmation(connection: Connection, signature: string) {
   throw new GaslessError("Confirmation is pending. Check the transaction before trying again.");
 }
 
-export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }: {
+type ReviewProps = {
   owner: PublicKey; sponsor: PublicKey; selection: GaslessSelection;
   onClose: (rescan: boolean) => void; onComplete: (receipt: ClaimReceipt) => void;
-}) {
+};
+
+export function GaslessReview(props: ReviewProps) {
+  const { selection, owner, onClose } = props;
+  // Below the known floor there is no transaction to prepare or sign.
+  if (!Array.isArray(selection) && selection.kind === "rewards") {
+    const gross = [...selection.closes, ...selection.rewards].reduce((sum, row) => sum + row.lamports, 0);
+    const gap = rewardShortfall(gross);
+    if (gap > 0) return (
+      <ReviewScreen open title="Below gasless minimum" description={shortAddress(owner.toBase58()) + " · Pump.fun"}
+        onClose={() => onClose(false)}
+        actions={<>
+          <Button variant="ghost" onClick={() => onClose(false)}>Back to selection</Button>
+          <Button variant="primary" onClick={() => onClose(true)}>Rescan</Button>
+        </>}>
+        <dl className="grid grid-cols-[1fr_auto] gap-2 text-14 text-mid [&_dd]:text-right [&_dd]:font-mono">
+          <dt>Selected before fees</dt><dd>{sol(gross)}</dd>
+          <dt>Estimated minimum</dt><dd>{sol(gross + gap)}</dd>
+        </dl>
+        <p className="mt-4 text-14 text-warn">You need at least {sol(gap)} more before fees.</p>
+        <p className="mt-2 text-14 text-mid">Add eligible empty accounts or Pump.fun SOL rewards, or wait for more rewards and rescan.
+          You can also fund your wallet to claim normally.</p>
+      </ReviewScreen>
+    );
+  }
+  return <TransactionReview {...props} />;
+}
+
+function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: ReviewProps) {
   const { connection } = useConnection();
   const wallet = useWallet();
   const { signTransaction, signAllTransactions } = claimMethods(wallet.wallet?.adapter, wallet);
