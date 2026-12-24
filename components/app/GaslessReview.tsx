@@ -24,7 +24,7 @@ import { claimMethods } from "@/lib/walletBatch";
 export type GaslessSelection = ScannedAccount[] | Recovery | SponsoredBatch;
 
 async function preview(connection: Connection, sponsor: PublicKey, owner: PublicKey, selection: GaslessSelection) {
-  const code = !Array.isArray(selection) && selection.kind === "batch" && !selection.closes.length && !selection.recoveries.length ? null : storedReferralCode();
+  const code = storedReferralCode();
   const referral = code ? await resolveReferrer(code) : null;
   const request = !Array.isArray(selection) && selection.kind === "batch" ? batchRequest(selection) : null;
   const plan = Array.isArray(selection)

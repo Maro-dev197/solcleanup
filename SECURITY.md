@@ -54,7 +54,9 @@ programs directly to their maintainers.
 Rent returns to the connected wallet. Claims may pay SOL or tokens to
 wallet-owned accounts. Optional swaps use a temporary trading account.
 Service fees can be paid in SOL or in the reward asset. A referral may
-receive a share of the rent fee without increasing the total charged.
+receive a share of the service fee without increasing the total charged.
+Token referral payouts require an existing receiving account for the same mint
+and token program. The claimant never funds a referrer account deposit.
 The gasless rate replaces the standard rate for sponsored actions.
 
 Review the [fee schedule](https://solcleanup.xyz/docs#fees) and

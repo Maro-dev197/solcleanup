@@ -662,7 +662,9 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
                 </p>
               </div>
               <p>
-                The rent fee goes to the public fee wallet in the same transaction and settles only if the accounts close.
+                Service fees settle only when the transaction succeeds. If you followed a referral link,
+                SolCleanup can share the fee with the referrer in the same transaction. Your service fee stays the same.
+                The public fee wallet receives the remainder.
               </p>
               <a
                 href={solscanAccount(FEE_WALLET)}

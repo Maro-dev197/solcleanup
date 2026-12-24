@@ -1,4 +1,5 @@
 import { ComputeBudgetProgram, type Connection, PublicKey, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
+import { reviewReferral } from "../referral";
 import { txByteBudget } from "../close";
 import { needsSwapPartner } from "../cleanup";
 import type { ScannedAccount } from "../scan";
@@ -27,7 +28,7 @@ function combine(owner: PublicKey, cashback: Action, rent: Action, batch: Job): 
   const budget = ComputeBudgetProgram.programId;
   if (!claimLimit?.programId.equals(budget) || !closeLimit?.programId.equals(budget) ||
       !price?.programId.equals(budget) || price.data[0] !== 3 || claimLimit.data[0] !== 2 || closeLimit.data[0] !== 2 || !claim ||
-      rewardTransfers.length > 1 || (rewardTransfers.length && !cashback.rewardFees?.length)) return null;
+      rewardTransfers.length > (cashback.referralCode ? 2 : 1) || (rewardTransfers.length && !cashback.rewardFees?.length)) return null;
   const units = claimLimit.data.readUInt32LE(1) + closeLimit.data.readUInt32LE(1);
   if (units > 1_400_000) return null;
   const instructions = [ComputeBudgetProgram.setComputeUnitLimit({ units }), price, claim, ...rewardTransfers, ...closes];
@@ -42,6 +43,7 @@ function combine(owner: PublicKey, cashback: Action, rent: Action, batch: Job): 
     details: [["Pump.fun cashback", cashback.details[0]![1]], ...cashback.details.slice(1), ...rent.details],
     rewardFees: cashback.rewardFees,
     rentFee: rent.rentFee,
+    referralCode: cashback.referralCode ?? rent.referralCode,
     closeCount: rent.closeCount,
     minimumGain: cashback.minimumGain + rent.minimumGain,
     recheck: async () => { await cashback.recheck(); await rent.recheck(); },
@@ -81,9 +83,10 @@ export async function prepareReview(connection: Connection, owner: PublicKey, re
   progress?: (done: number) => void): Promise<PreparedReview> {
   requireCheck(requested.length > 0, "Select at least one item.");
   const skipped: SkippedSwap[] = [];
+  const referral = await reviewReferral(connection, owner);
   const built = await previewMap(requested, active, async (job) => {
     try {
-      return { job, action: await job.build() };
+      return { job, action: await job.build(referral) };
     } catch (error) {
       if (job.swap && !job.accounts && error instanceof SwapUnavailable) {
         return { account: job.swap, reason: error.message };

@@ -213,10 +213,12 @@ export function RewardsView() {
           <div aria-hidden className="pointer-events-none absolute -left-24 -top-24 size-72 rounded-full bg-accent opacity-[0.10] blur-3xl" />
           <h2 className="display relative text-32 font-medium text-hi md:text-48">Bring your friends and start earning</h2>
           <p className="relative mt-4 max-w-[520px] text-16 text-mid">
-            Get {SHARE} of our fee every time someone you invited claims through SolCleanup.
+            Earn {SHARE} of eligible fees on rent refunds, stranded SOL, swaps and protocol rewards.
+            Small gasless rewards may pay a reduced share to cover sponsorship.
           </p>
           <p className="relative mt-3 max-w-[520px] text-12 text-meta">
-            Paid on-chain in the same transaction as their claim. Keep at least 0.001 SOL in your wallet to receive rewards.
+            Keep 0.001 SOL in your wallet to receive SOL payouts. Token payouts require an existing account for that token
+            and room in the transaction. The totals below track SOL payouts only.
           </p>
           <div className="relative mt-8 grid gap-4 sm:grid-cols-2">
             <Tile label="SOL earned" accent>
@@ -224,7 +226,7 @@ export function RewardsView() {
                 {data.s === "ready" ? formatSol(data.earnedLamports) : "0"} <span className="text-14 text-accent-dim">SOL</span>
               </p>
             </Tile>
-            <Tile label="Referred claims">
+            <Tile label="Referred SOL claims">
               <p className="font-mono text-32 leading-none text-hi tnum">{data.s === "ready" ? data.claims.toLocaleString("en-US") : "0"}</p>
             </Tile>
           </div>
@@ -359,7 +361,7 @@ export function RewardsView() {
       {/* How it works */}
       <ol className="mt-6 grid gap-4 md:grid-cols-2">
         <Step i={0} icon={Link2} title="Share your link" text="Anyone who opens it is remembered as your invite for 30 days." />
-        <Step i={1} icon={Coins} title="You're paid instantly" text={`${SHARE} of that fee lands in your wallet in the same transaction.`} />
+        <Step i={1} icon={Coins} title="You're paid instantly" text="Your share goes straight to your wallet in the same transaction as the claim." />
       </ol>
     </section>
   );

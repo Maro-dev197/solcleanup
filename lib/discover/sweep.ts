@@ -1,5 +1,5 @@
 import {
-  type Connection, Keypair, PublicKey, ComputeBudgetProgram, SystemProgram, TransactionInstruction, TransactionMessage, VersionedTransaction,
+  type Connection, Keypair, PublicKey, ComputeBudgetProgram, TransactionInstruction, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountInstruction, createCloseAccountInstruction, createTransferCheckedInstruction,
@@ -7,6 +7,7 @@ import {
   TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, unpackAccount, unpackMint,
 } from "@solana/spl-token";
 import { FEE_WALLET, FEE_PERCENT_LABEL, SWAP_BPS, SWAP_PERCENT_LABEL, WSOL_MINT } from "../config";
+import { referralKey, type ReviewReferral, solFeeTransfers } from "../feeSplit";
 import { feeFor, type ScannedAccount } from "../scan";
 import { eligible, swapFeeFor } from "../cleanup";
 import { shortAddress } from "../format";
@@ -67,7 +68,7 @@ async function requestRoute(params: URLSearchParams): Promise<Route> {
 export function swapJobs(connection: Connection, owner: PublicKey, rows: ScannedAccount[], price: number | null): Job[] {
   return rows.map((swap) => ({
     label: swap.symbol || shortAddress(swap.mint), swap,
-    build: () => sweep(connection, owner, swap, price),
+    build: ref => sweep(connection, owner, swap, price, ref),
   }));
 }
 
@@ -101,13 +102,16 @@ export function validateRoute(route: Route, a: ScannedAccount, owner: PublicKey,
   return { swap: new TransactionInstruction({ programId: jupiter, keys, data }), source, output, minimum, out };
 }
 
-export async function sweep(connection: Connection, owner: PublicKey, a: ScannedAccount, solPrice: number | null): Promise<Action> {
+export async function sweep(connection: Connection, owner: PublicKey, a: ScannedAccount, solPrice: number | null, referral?: ReviewReferral): Promise<Action> {
   requireCheck(eligible(a) && Number.isSafeInteger(a.lamports), "This balance cannot be swapped. It will stay in your wallet.");
   const program = new PublicKey(a.programId);
   requireCheck(program.equals(TOKEN_PROGRAM_ID) || program.equals(TOKEN_2022_PROGRAM_ID));
   const input = new PublicKey(a.mint);
   const account = new PublicKey(a.address);
   const raw = BigInt(a.amountRaw);
+  // Jupiter accepts one platform destination. On referred routes request
+  // zero platform bps and split the native SOL fee after unwrapping instead.
+  const referred = !!referralKey(owner, referral);
   const read = async () => {
     const [sourceInfo, mintInfo, feeInfo] = await connection.getMultipleAccountsInfo([account, input, feeAta], "confirmed");
     requireCheck(sourceInfo && mintInfo && sourceInfo.lamports === a.lamports);
@@ -117,18 +121,18 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
       token.amount === raw && (!token.closeAuthority || token.closeAuthority.equals(owner)) && mint.decimals === a.decimals);
     requireCheck(getExtensionTypes(mint.tlvData).every((ext) => supportedExtensions.has(ext)),
       "This token uses extensions that Sweep & Swap cannot safely handle.");
-    if (feeInfo) {
+    if (feeInfo && !referred) {
       const vault = unpackAccount(feeAta, feeInfo);
       requireCheck(vault.owner.equals(feeWallet) && vault.mint.equals(wsol) && !vault.isFrozen && vault.isInitialized);
     }
-    return { nativeFee: !feeInfo, size: program.equals(TOKEN_PROGRAM_ID) ? 165 : getAccountLen([ExtensionType.ImmutableOwner, ...getExtensionTypes(mint.tlvData).map(getAccountTypeOfMintType)]) };
+    return { nativeFee: referred || !feeInfo, size: program.equals(TOKEN_PROGRAM_ID) ? 165 : getAccountLen([ExtensionType.ImmutableOwner, ...getExtensionTypes(mint.tlvData).map(getAccountTypeOfMintType)]) };
   };
   const { nativeFee, size } = await read();
   const signer = Keypair.generate();
   const trader = signer.publicKey;
   const params = new URLSearchParams({
     inputMint: a.mint, outputMint: WSOL_MINT, amount: a.amountRaw, taker: trader.toBase58(),
-    slippageBps: String(slippage), wrapAndUnwrapSol: "false", maxAccounts: "32", maxBytes: "850",
+    slippageBps: String(slippage), wrapAndUnwrapSol: "false", maxAccounts: "32", maxBytes: referred ? "801" : "850",
     ...(!nativeFee ? { platformFeeBps: String(SWAP_BPS), feeAccount: feeAta.toBase58() } : {}),
   });
   const expires = Date.now() + 90_000;
@@ -151,6 +155,7 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
     await connection.getMinimumBalanceForRentExemption(size, "confirmed");
   const close = (key: PublicKey, authority: PublicKey, tokenProgram = TOKEN_PROGRAM_ID) =>
     createCloseAccountInstruction(key, owner, authority, [], tokenProgram);
+  const { transfers, referralCode } = solFeeTransfers(owner, BigInt(rentFee) + swapFee, referral);
   const instructions = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: 800_000 }),
     createAssociatedTokenAccountInstruction(owner, source, trader, input, program),
@@ -158,7 +163,7 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
     createTransferCheckedInstruction(account, input, source, owner, raw, a.decimals, [], program),
     swap,
     close(source, trader, program), close(output, trader), close(account, owner, program),
-    SystemProgram.transfer({ fromPubkey: owner, toPubkey: feeWallet, lamports: BigInt(rentFee) + swapFee }),
+    ...transfers,
   ];
   const closeCount = 3;
   const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: PublicKey.default.toBase58(),
@@ -168,7 +173,7 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
   }
   return {
     title: "Swap " + (a.symbol || shortAddress(a.mint)) + " for SOL", swapRentLamports, signer, tables, instructions, minimumGain, expires,
-    closeCount,
+    closeCount, referralCode,
     recheck: async () => { requireCheck((await read()).nativeFee === nativeFee); },
     details: [
       ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],

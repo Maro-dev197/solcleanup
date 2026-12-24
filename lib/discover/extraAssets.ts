@@ -1,7 +1,7 @@
 import { type AccountInfo, type Connection, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
 import { type AssetSource, domainName, programs } from "../assetPrograms";
-import { FEE_WALLET } from "../config";
+import { type ReviewReferral, solFeeTransfers } from "../feeSplit";
 import { feeFor } from "../scan";
 import { type Action, requireCheck, ReviewError, simulate, sol } from "./transaction";
 
@@ -130,7 +130,7 @@ async function checkSigner(connection: Connection, asset: ExtraAsset) {
     "This NFT’s signer has activity or holdings. Burning it could lock assets permanently.");
 }
 
-export async function buildAssetAction(connection: Connection, owner: PublicKey, selected: ExtraAsset): Promise<Action> {
+export async function buildAssetAction(connection: Connection, owner: PublicKey, selected: ExtraAsset, referral?: ReviewReferral): Promise<Action> {
   const { source, address, lamports } = selected;
   const core = source === "Metaplex Core";
   const verify = async () => {
@@ -165,7 +165,8 @@ export async function buildAssetAction(connection: Connection, owner: PublicKey,
   requireCheck(Number.isSafeInteger(gross) && gross > 0 && (core ? gross <= lamports :
     source === "OpenBook v2" ? gross >= lamports : gross === lamports), "Unexpected rent refund. Rescan before continuing.");
   const rentFee = feeFor(gross);
-  if (rentFee) action.instructions.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: new PublicKey(FEE_WALLET), lamports: rentFee }));
+  const { transfers, referralCode } = solFeeTransfers(owner, BigInt(rentFee), referral);
+  action.instructions.push(...transfers);
   action.details.push(["Refund before fees", sol(gross)]);
-  return { ...action, rentFee, minimumGain: BigInt(gross - rentFee) };
+  return { ...action, rentFee, referralCode, minimumGain: BigInt(gross - rentFee) };
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import bs58 from "bs58";
-import { Connection, type ParsedTransactionWithMeta, PublicKey, SystemInstruction } from "@solana/web3.js";
+import { Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, SystemInstruction } from "@solana/web3.js";
 import { POST as devRpc } from "../app/api/rpc/route";
 import { type AssetSource, programs, sources } from "../lib/assetPrograms";
 import { protectedDomain } from "../lib/cleanup";
@@ -69,7 +69,7 @@ function setup(source: AssetSource) {
     getFeeForMessage: async () => ({ value: 5000 }),
     simulateTransaction: async (tx: { message: { compiledInstructions: unknown[] } }, options: { accounts: { addresses: string[] } }) => {
       assert.deepEqual(options.accounts.addresses, [owner.toBase58(), address.toBase58()]);
-      const fee = tx.message.compiledInstructions.length === 4 ? feeFor(refund) : 0;
+      const fee = tx.message.compiledInstructions.length >= 4 ? feeFor(refund) : 0;
       return { value: { accounts: [{ lamports: balance + refund - 5000 - fee },
         !state.removed ? { lamports: 10, data: ["AQ=="] } : core ? { lamports: 897840, data: ["AA=="] } : null] } };
     },
@@ -104,6 +104,14 @@ for (const source of sources) {
     const transfer = SystemInstruction.decodeTransfer(action.instructions[1]!);
     assert.equal(transfer.toPubkey.toBase58(), FEE_WALLET);
     assert.equal(transfer.lamports, BigInt(feeFor(refund)));
+    const ref = { wallet: Keypair.generate().publicKey.toBase58(), shareBps: 4000, code: "test", minimumLamports: 0n };
+    const split = await buildAssetAction(connection, owner, asset, ref);
+    assert.equal(split.referralCode, ref.code);
+    assert.equal((await simulate(connection, owner, split)).change, change);
+    const payments = split.instructions.slice(1).map(ix => SystemInstruction.decodeTransfer(ix));
+    assert.equal(payments[1]!.toPubkey.toBase58(), ref.wallet);
+    assert.equal(payments[1]!.lamports, transfer.lamports * 4n / 10n);
+    assert.equal(payments[0]!.lamports + payments[1]!.lamports, transfer.lamports);
     const tx = { blockTime: 10, meta: { preBalances: [1e6], postBalances: [1e6 + change] },
       transaction: { signatures: ["sig"], message: { accountKeys: [{ pubkey: owner }],
         instructions: [{ programId: ix.programId, accounts: ix.keys.map(k => k.pubkey), data: bs58.encode(ix.data) }] } } };

@@ -27,6 +27,8 @@ export interface Action {
   swapRentLamports?: number;
   recheck: () => Promise<void>;
   rentFee?: number;
+  // Present only when this transaction actually pays a SOL referral.
+  referralCode?: string;
   // Number of rent sources touched by a close operation, including NFT metadata.
   closeCount?: number;
   rewardFees?: Balance[];

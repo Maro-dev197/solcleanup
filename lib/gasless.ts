@@ -7,8 +7,9 @@ import {
   ComputeBudgetProgram, type Connection, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import {
-  clampShareBps, FEE_WALLET, GASLESS_FEE_BPS, LAMPORTS_PER_SIGNATURE, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
+  FEE_WALLET, GASLESS_FEE_BPS, LAMPORTS_PER_SIGNATURE, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
 } from "./config";
+import { type Referral, referralAmount, referralKey } from "./feeSplit";
 import type { ScannedAccount } from "./scan";
 import { gaslessQuote, mustPreserve } from "./cleanup";
 import { directAuthority, inspectSource, withdrawExcess, type Recovery } from "./discover/stranded";
@@ -158,7 +159,6 @@ async function readConfirmed<T>(read: () => Promise<T>, stale?: (result: T) => b
   return read();
 }
 
-type Referral = { wallet: string; shareBps: number };
 type Source = { address: string; programId: string; lamports: number; mint: string; amount: bigint;
   reward?: NativeReward["source"]; rewardReserve?: number; pumpClose?: PumpRewardInfo; withdrawal?: number };
 
@@ -193,8 +193,7 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
       (pumpRent(a) && pumpCloses.includes(a.address))) : sponsorableSelection(selection));
   }
   const treasury = new PublicKey(FEE_WALLET);
-  const ref = referral && referral.wallet !== owner.toBase58() && referral.wallet !== FEE_WALLET &&
-    referral.wallet !== sponsor.toBase58() ? new PublicKey(referral.wallet) : null;
+  const ref = referralKey(owner, referral, sponsor);
   const sources = addresses.map(a => new PublicKey(a));
   const keys = [owner, sponsor, treasury, ...sources, ...(ref ? [ref] : [])];
   check(PublicKey.isOnCurve(owner.toBytes()) && sources.length > 0 && sources.length <= MAX_SPONSORED &&
@@ -303,12 +302,14 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
       ? "This recovery alone is below the minimum wallet balance. Add SOL or recover more rent first."
       : "Select more empty accounts to meet Solana’s minimum wallet balance.");
   }
-  // Exclude reward proceeds even when the same source also returns a rent deposit.
-  const rewardTotal = rows.reduce((sum, row) =>
-    row.reward ? sum + (row.pumpClose?.cashbackLamports ?? row.lamports) : sum, 0);
-  const shareable = gaslessQuote(gross - rewardTotal).fee;
-  const share = ref && referral ? Math.floor(shareable * clampShareBps(referral.shareBps) / 10_000) : 0;
-  const referralFee = ref && (states.at(-1) || share >= minimum) ? share : 0;
+  // Share the combined fee once. Keep small rewards eligible by reserving
+  // 3x the planned cost first. Recheck actual cost on the signed message below.
+  const requested = ref && referral ? Number(referralAmount(BigInt(fee), referral.shareBps)) : 0;
+  const share = hasRewards ? Math.min(requested, Math.max(0, fee - defaultCost * REWARD_COST_MULTIPLE)) : requested;
+  const recipient = states.at(-1);
+  const referralFee = ref && (recipient
+    ? recipient.owner.equals(SystemProgram.programId) && !recipient.executable && !recipient.data.length
+    : share >= minimum) ? share : 0;
   const instructions = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: UNITS }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: PRICE }),

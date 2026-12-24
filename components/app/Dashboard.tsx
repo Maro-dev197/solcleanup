@@ -375,7 +375,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   function reviewRecovery(item: Recovery) {
     if (recoveryBlocked || !canSign || busy || result?.owner !== owner) return;
     if (offerGasless) return setGasless(item);
-    setReview({ jobs: [{ label: "Recover stranded SOL", build: () => buildRecovery(connection, publicKey, item) }] });
+    setReview({ jobs: [{ label: "Recover stranded SOL", build: ref => buildRecovery(connection, publicKey, item, ref) }] });
   }
 
   function reviewSelected() {
@@ -386,7 +386,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     if (gaslessReady) return setGasless(sponsoredBatch ?? selectedAccounts);
     if (!chosen.length && !swaps.length && !withdrawals.length) return void close.prepare(closes);
     const jobs = [...selectedJobs(connection, publicKey, result, chosen, closes, true),
-      ...withdrawals.map(item => ({ label: "Recover stranded SOL", build: () => buildRecovery(connection, publicKey, item) })),
+      ...withdrawals.map<Job>(item => ({ label: "Recover stranded SOL", build: ref => buildRecovery(connection, publicKey, item, ref) })),
       ...swapJobs(connection, publicKey, swaps, result.solPriceUsd)];
     setReview({ jobs });
   }
@@ -622,7 +622,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             busy={busy} canSign={canSign} review={asset => {
               if (!canSign || busy || result.owner !== owner) return;
               setReview({ jobs: [{ label: asset.market ? "Close OpenOrders" : "Burn one Core NFT",
-                build: () => buildAssetAction(connection, publicKey, asset) }] });
+                build: ref => buildAssetAction(connection, publicKey, asset, ref) }] });
             }} />}
 
           {/* Empty-state messaging */}

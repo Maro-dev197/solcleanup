@@ -3,6 +3,8 @@
  * this browser for 30 days (first link wins). At claim time the code is
  * resolved to the referrer's wallet, which receives its share on-chain.
  */
+import { type Connection, type PublicKey, SystemProgram } from "@solana/web3.js";
+import { referralKey, type ReviewReferral } from "./feeSplit";
 import { REFERRAL_CODE_RE, clampShareBps } from "./config";
 
 const KEY = "solcleanup-ref";
@@ -51,6 +53,24 @@ export async function resolveReferrer(code: string): Promise<{ wallet: string; s
     return { wallet: data.wallet, shareBps: clampShareBps(data.shareBps) };
   } catch {
     return null;
+  }
+}
+
+// Resolve once per review, before parallel jobs start. Bind reporting to
+// this code even if browser storage changes while the wallet is open.
+export async function reviewReferral(connection: Connection, owner: PublicKey): Promise<ReviewReferral | undefined> {
+  const code = storedReferralCode();
+  if (!code) return;
+  const ref = await resolveReferrer(code);
+  const key = referralKey(owner, ref);
+  if (!key || !ref) return;
+  try {
+    const info = await connection.getAccountInfo(key, "confirmed");
+    if (info && (info.executable || !info.owner.equals(SystemProgram.programId) || info.data.length)) return;
+    const minimum = info?.lamports ? 0 : await connection.getMinimumBalanceForRentExemption(0, "confirmed");
+    if (Number.isSafeInteger(minimum) && minimum >= 0) return { ...ref, code, minimumLamports: BigInt(minimum) };
+  } catch {
+    // A referral lookup failure must not block the user's claim.
   }
 }
 

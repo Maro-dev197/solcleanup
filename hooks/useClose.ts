@@ -66,8 +66,9 @@ export function useClose() {
         setState({ status: "done", plan, outcomes });
         // Referred claims: let the server verify them on-chain for the referrer's stats.
         const code = storedReferralCode();
-        if (code && plan.ready.some((b) => b.referrer && b.referralLamports > 0)) {
-          reportReferredClaims(outcomes.flatMap((o) => (o.ok ? [o.signature] : [])), code);
+        if (code) {
+          const paid = new Set(plan.ready.filter(b => b.referralLamports > 0).map(b => b.index));
+          reportReferredClaims(outcomes.flatMap(o => o.ok && paid.has(o.index) ? [o.signature] : []), code);
         }
       } catch (e) {
         const rejected = isUserRejection(e);

@@ -1,11 +1,13 @@
-import { type AccountInfo, ComputeBudgetProgram, type Connection, PublicKey, SystemProgram } from "@solana/web3.js";
+import { type AccountInfo, ComputeBudgetProgram, type Connection, PublicKey, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import {
   createAssociatedTokenAccountIdempotentInstruction, createTransferCheckedInstruction,
-  getAssociatedTokenAddressSync, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, unpackAccount, unpackMint,
+  getAssociatedTokenAddressSync, getMemoTransfer, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, unpackAccount, unpackMint,
 } from "@solana/spl-token";
 import { FEE_WALLET, WSOL_MINT } from "../config";
 import { accounts, type Balance, RAY, type Result, rewardSymbol, USDC } from "./balances";
 import { parseAddress } from "../address";
+import { referralAmount, referralKey, type ReviewReferral, solFeeTransfers } from "../feeSplit";
+import { reviewBudget, sizeIssue } from "../walletBudget";
 import { rewardFeeFor } from "../cleanup";
 import { splitReward } from "./totals";
 import { type Action, requireCheck } from "./transaction";
@@ -53,11 +55,12 @@ export async function setupRewardAccounts(connection: Connection, payer: PublicK
   };
 }
 
-function canReceive(mint: PublicKey, program: PublicKey, address: PublicKey, info?: AccountInfo<Buffer> | null) {
+function canReceive(mint: PublicKey, program: PublicKey, address: PublicKey, info?: AccountInfo<Buffer> | null, recipient = treasury) {
   if (!info || !info.owner.equals(program) || info.data.length < 165) return false;
   try {
     const account = unpackAccount(address, info, program);
-    return account.owner.equals(treasury) && account.mint.equals(mint) && account.isInitialized && !account.isFrozen;
+    return account.owner.equals(recipient) && account.mint.equals(mint) && account.isInitialized && !account.isFrozen &&
+      !getMemoTransfer(account)?.requireIncomingTransferMemos;
   } catch {
     return false;
   }
@@ -87,7 +90,7 @@ export async function checkRewardDestinations(connection: Connection, result: Re
 
 // Apply only to reviewed protocol payouts, never to a full token balance, deposit
 // or a stake withdrawal. Discovery and its gross simulations stay fee-free.
-export async function applyRewardFees(connection: Connection, owner: PublicKey, claim: Action, items: Balance[]): Promise<Action> {
+export async function applyRewardFees(connection: Connection, owner: PublicKey, claim: Action, items: Balance[], referral?: ReviewReferral): Promise<Action> {
   requireCheck(items.length && !claim.rewardFees && !claim.expires && !claim.kind);
   const payouts = items.map(splitReward);
   const action: Action = {
@@ -99,9 +102,9 @@ export async function applyRewardFees(connection: Connection, owner: PublicKey, 
     requireCheck(items.length === 1 && !fee.mint && !action.credits?.length && action.minimumGain === items[0]!.lamports &&
       net.lamports && net.lamports > 0n && fee.lamports !== undefined);
     action.minimumGain = net.lamports;
-    if (fee.lamports) action.instructions.push(SystemProgram.transfer({
-      fromPubkey: owner, toPubkey: treasury, lamports: fee.lamports,
-    }));
+    const payment = solFeeTransfers(owner, fee.lamports, referral);
+    action.instructions.push(...payment.transfers);
+    action.referralCode = payment.referralCode;
     return action;
   }
 
@@ -124,13 +127,32 @@ export async function applyRewardFees(connection: Connection, owner: PublicKey, 
     return [{ address, mint, program, recipient, amount: fee.raw, decimals: net.decimals }];
   });
   if (!transfers.length) return action;
-  const destinations = await connection.getMultipleAccountsInfo(transfers.map((t) => t.recipient), "confirmed");
+  // In-kind rewards can only pay existing, verified token accounts. Never
+  // charge the claimant for creating a referrer ATA or count tokens as SOL.
+  const ref = referralKey(owner, referral);
+  const atas = ref ? transfers.map(t => getAssociatedTokenAddressSync(t.mint, ref, false, t.program)) : [];
+  const destinations = await connection.getMultipleAccountsInfo([...transfers.map(t => t.recipient), ...atas], "confirmed");
+  const normal = [...action.instructions];
+  const split = [...action.instructions];
   for (const [i, { address, mint, program, recipient, amount, decimals }] of transfers.entries()) {
     const info = destinations[i];
     const message = "SolCleanup cannot receive " + rewardSymbol(mint.toBase58()) +
       " yet. Deselect this reward to continue with other claims.";
     requireCheck(canReceive(mint, program, recipient, info), message);
-    action.instructions.push(createTransferCheckedInstruction(address, mint, recipient, owner, amount, decimals, [], program));
+    const send = (to: PublicKey, raw: bigint) =>
+      createTransferCheckedInstruction(address, mint, to, owner, raw, decimals, [], program);
+    normal.push(send(recipient, amount));
+    const ata = atas[i];
+    const share = referral ? referralAmount(amount, referral.shareBps) : 0n;
+    if (ref && ata && share && canReceive(mint, program, ata, destinations[i + transfers.length], ref)) {
+      split.push(send(recipient, amount - share), send(ata, share));
+    } else split.push(send(recipient, amount));
+  }
+  action.instructions = normal;
+  if (split.length > normal.length) {
+    const message = new TransactionMessage({ payerKey: owner, recentBlockhash: PublicKey.default.toBase58(),
+      instructions: reviewBudget(split) }).compileToV0Message(action.tables);
+    if (!sizeIssue(new VersionedTransaction(message))) action.instructions = split;
   }
   return action;
 }

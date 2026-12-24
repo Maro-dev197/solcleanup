@@ -36,7 +36,6 @@ import {
   CU_PADDING_RATIO,
   CU_SIMULATION_LIMIT,
   clampShareBps,
-  FEE_BPS,
   FEE_WALLET,
   LAMPORTS_PER_SIGNATURE,
   MAX_CLOSES_PER_TX,
@@ -46,6 +45,7 @@ import {
   TOKEN_PROGRAM_ID,
   VALUE_THRESHOLD_USD,
 } from "./config";
+import { type Referral, referralAmount, referralKey } from "./feeSplit";
 import { isDomainMint } from "./discover/domains";
 import { mustPreserve, protectedDomain, rewardFeeFor } from "./cleanup";
 import { fetchPrices } from "./market";
@@ -57,6 +57,8 @@ import { feeFor, type ScannedAccount } from "./scan";
 import { createBurnNftInstruction } from "./nft";
 import { createBurnCnftInstruction, fetchCnftProof } from "./cnft";
 
+export type { Referral } from "./feeSplit";
+
 export interface Batch {
   index: number;
   accounts: ScannedAccount[];
@@ -67,23 +69,23 @@ export interface Batch {
   referrer?: string;
   /** The referrer's share of the fee, in basis points (from their code, capped). */
   referralBps: number;
-  /** Part of feeLamports that goes to the referrer. */
+  /** Share of both the rent fee and any paired cashback fee. */
   referralLamports: number;
 }
 
 /** The referrer's cut of a fee, rounded down to the lamport. */
-export const referralFor = (feeLamports: number, bps: number): number => Math.floor((feeLamports * clampShareBps(bps)) / 10_000);
+export const referralFor = (feeLamports: number, bps: number): number => Number(referralAmount(BigInt(feeLamports), bps));
 
-/** Who referred this claim and at what rate. */
-export interface Referral {
-  wallet: string;
-  shareBps: number;
-}
+// A paired cashback payment has its own rounded fee, separate from rent.
+const cashbackFee = (accounts: ScannedAccount[]) => accounts.reduce((sum, a) => sum +
+  (a.kind === "pump" ? rewardFeeFor(BigInt(a.pump?.cashbackLamports ?? 0)) : 0n), 0n);
 
 /** Recompute fee and referral for a given rent, keeping the batch's referrer. */
 function withRent(b: Batch, rent: number, referrer: string | undefined = b.referrer): Batch {
   const fee = feeFor(rent);
-  return { ...b, rentLamports: rent, feeLamports: fee, referrer, referralLamports: referrer ? referralFor(fee, b.referralBps) : 0 };
+  const total = BigInt(fee) + cashbackFee(b.accounts);
+  const referralLamports = referrer ? Number(referralAmount(total, b.referralBps)) : 0;
+  return { ...b, rentLamports: rent, feeLamports: fee, referrer, referralLamports };
 }
 
 export interface SimulatedBatch extends Batch {
@@ -185,6 +187,7 @@ function fitBatch(owner: PublicKey, batch: Batch, reservedBytes: number): Batch 
  * Without an owner (UI estimates) only the slot cap applies.
  */
 export function makeBatches(accounts: ScannedAccount[], owner?: PublicKey, referral?: Referral, reservedBytes = 0): Batch[] {
+  if (owner && referral && !referralKey(owner, referral)) referral = undefined;
   const closable = accounts.filter((a) => a.closable);
   const groups: ScannedAccount[][] = [];
   let current: ScannedAccount[] = [];
@@ -271,18 +274,13 @@ export function buildInstructions(
       ),
     );
   }
-  // Fee is computed from this batch's rent only, using the same function the UI shows.
-  const fee = Math.floor((batch.rentLamports * FEE_BPS) / 10_000);
-  const referral = batch.referrer ? Math.min(fee, batch.referralLamports) : 0;
-  // Paired Pump cashback is excluded from rent. Include its own fee once in
-  // the same transfer so the message size and rent referral stay unchanged.
-  const cashbackFee = batch.accounts.reduce((sum, a) => sum +
-    (a.kind === "pump" ? rewardFeeFor(BigInt(a.pump?.cashbackLamports ?? 0)) : 0n), 0n);
-  const service = BigInt(fee - referral) + cashbackFee;
+  const fee = BigInt(feeFor(batch.rentLamports)) + cashbackFee(batch.accounts);
+  const referral = batch.referrer ? referralAmount(fee, batch.referralBps) : 0n;
+  const service = fee - referral;
   if (service > 0n) {
     ixs.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: feeWallet, lamports: service }));
   }
-  if (batch.referrer && referral > 0) {
+  if (batch.referrer && referral > 0n) {
     ixs.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: new PublicKey(batch.referrer), lamports: referral }));
   }
   return ixs;
@@ -398,7 +396,7 @@ export async function planClose(
   referredBy?: Referral,
 ): Promise<Plan> {
   // Never let a wallet refer itself; a 0% rate means no referral transfer at all.
-  const referral = referredBy && referredBy.wallet !== owner.toBase58() && clampShareBps(referredBy.shareBps) > 0 ? referredBy : undefined;
+  const referral = referralKey(owner, referredBy) ? referredBy : undefined;
   const referrer = referral?.wallet;
   // cNFTs need a fresh Merkle proof before their transaction can be built or sized.
   const prepared: ScannedAccount[] = [];

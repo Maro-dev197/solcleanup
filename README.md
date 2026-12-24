@@ -72,9 +72,9 @@ review. Swaps can share a wallet request. Unsupported routes, skipped quotes
 and failures never fall back to burns. Each quote
 uses an isolated temporary signer, a 0.5% slippage limit and one atomic
 transaction. The original account's rent fee is 3.5%. A 3% fee is included
-in Jupiter's exact-input RouteV2 quote if the service wallet has an initialized
-wSOL token account. Otherwise the transaction transfers 3% of the minimum SOL
-output to that wallet. Temporary account deposits are returned to the user.
+in Jupiter's exact-input RouteV2 quote for non-referred swaps if the service wallet
+has an initialized wSOL token account. Otherwise the route must have zero platform
+fee and the transaction collects 3% of the minimum SOL output after unwrapping. Temporary account deposits are returned to the user.
 Unsupported routes, transfer extensions and failed simulations are skipped
 or stopped for review. Other burnable balances still require confirmation.
 
@@ -168,10 +168,16 @@ they succeed.
 - No service fee on compressed-NFT burns, which return no rent.
 - Fee wallet:
   [`HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp`](https://solscan.io/account/HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp)
-- A share of the rent fee (25% by default) goes to the referrer in the
-  same transaction. A wallet can't refer itself. If the referrer's wallet is
-  empty and its share is below the rent-exempt minimum, the whole fee goes to
-  the fee wallet instead of failing the claim.
+- Referrers receive a share of the service fee (25% by default, up to 50%)
+  in the same transaction. This covers rent, including OpenOrders and Core
+  refunds, swaps, stranded SOL, protocol rewards and sponsored claims.
+  Referred swaps split the combined rent and swap fees after unwrapping.
+  Self-referrals and paused codes earn nothing. A SOL payment below the
+  rent-exempt minimum requires an already funded wallet.
+- Token referrals settle in the original asset when the referrer has a usable
+  associated token account and both transfers fit. Otherwise the service wallet
+  receives the full fee. No claim funds a referrer account. Referral statistics
+  count SOL payouts only.
 
 ## What is protected
 
@@ -344,7 +350,7 @@ supabase/           database schema for referrals and rate limits
 
 A connected wallet below 10,000 lamports can review up to eight eligible items in one transaction. The owner signs once and receives the combined proceeds less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Proceeds must cover the minimum wallet balance.
 
-Sponsored Pump.fun claims support native SOL creator fees and cashback. Combine them with eligible Pump.fun and PumpSwap rent, empty token accounts and stranded SOL. Cashback is claimed before its rent account closes. These two items share one source and count separately toward the limit. The server derives the vaults from the signing wallet, checks the balances above rent and simulates the exact net payout. One 5% fee applies to the combined proceeds. Only rent and excess SOL participate in referrals. On batches with rewards the retained fee must cover at least three times the quoted network fee, including priority fees. If the amount is too small, combine eligible sources, wait for rewards to grow or fund the wallet for standard claims.
+Sponsored Pump.fun claims support native SOL creator fees and cashback. Combine them with eligible Pump.fun and PumpSwap rent, empty token accounts and stranded SOL. Cashback is claimed before its rent account closes. These two items share one source and count separately toward the limit. The server derives the vaults from the signing wallet, checks the balances above rent and simulates the exact net payout. One 5% fee applies to the combined proceeds. The referral share is calculated once on that fee and capped to leave three times the planned network cost for reward batches. On batches with rewards the retained fee must cover at least three times the quoted network fee, including priority fees. If the amount is too small, combine eligible sources, wait for rewards to grow or fund the wallet for standard claims.
 
 Stranded SOL recovery withdraws only the excess from directly controlled token accounts or mints. Each source stays open. Selecting a recovery replaces a close of the same account because that close would already return the excess.
 

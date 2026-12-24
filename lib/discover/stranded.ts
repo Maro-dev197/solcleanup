@@ -2,8 +2,9 @@ import {
   ACCOUNT_SIZE, AccountType, MINT_SIZE, MULTISIG_SIZE, NATIVE_MINT, NATIVE_MINT_2022,
   TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, unpackAccount, unpackMint, unpackMultisig,
 } from "@solana/spl-token";
-import { type AccountInfo, type Connection, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
+import { type AccountInfo, type Connection, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { FEE_PERCENT_LABEL, FEE_WALLET } from "../config";
+import { type ReviewReferral, solFeeTransfers } from "../feeSplit";
 import { recoveryQuote, rentFloor, type Stranded } from "../excess";
 import { type Action, requireCheck, ReviewError, sol } from "./transaction";
 
@@ -95,7 +96,7 @@ export function withdrawExcess(source: PublicKey, owner: PublicKey, programId: P
 
 export type Recovery = Inspection | Stranded["items"][number];
 
-export async function buildRecovery(connection: Connection, owner: PublicKey, item: Recovery): Promise<Action> {
+export async function buildRecovery(connection: Connection, owner: PublicKey, item: Recovery, referral?: ReviewReferral): Promise<Action> {
   const source = new PublicKey(item.address);
   const destination = owner.toBase58();
   const verify = async () => {
@@ -114,17 +115,15 @@ export async function buildRecovery(connection: Connection, owner: PublicKey, it
   };
   const withdraw = withdrawExcess(source, owner, new PublicKey(initial.program));
   const { fee, net } = recoveryQuote(item.excess);
-  const instructions = [withdraw];
-  if (fee > 0n) {
-    instructions.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: new PublicKey(FEE_WALLET), lamports: fee }));
-  }
+  const { transfers, referralCode } = solFeeTransfers(owner, fee, referral);
   return {
     kind: "stranded",
     title: "Recover stranded SOL",
     feeDetails: fee > 0n ? [["Stranded SOL · " + FEE_PERCENT_LABEL, sol(fee)]] : [],
     details: [["Excess SOL", sol(item.excess)],
       ["Rent left in account", sol(initial.reserve)], [item.kind, item.address], ["Destination", destination],
-      ["Fee wallet", FEE_WALLET]],
-    instructions, minimumGain: net, requirePositiveNet: true, recheck,
+      ["Fee wallet", FEE_WALLET],
+      ...(referralCode && referral ? [["Referrer", referral.wallet] as [string, string]] : [])],
+    instructions: [withdraw, ...transfers], referralCode, minimumGain: net, requirePositiveNet: true, recheck,
   };
 }

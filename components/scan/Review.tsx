@@ -1,5 +1,6 @@
 "use client";
 
+import { reportReferredClaims } from "@/lib/referral";
 import { rememberActivity } from "@/lib/portfolioSession";
 
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
@@ -110,7 +111,8 @@ export function Review({ jobs, target, finish, onComplete }: {
             if (step.preview.action.minimumGain !== undefined || step.preview.action.credits?.length) rememberActivity(target, signature);
             setConfirmed((prev) => [...prev, signature]);
             setSent("");
-            for (const job of step.jobs) job.confirmed?.(signature);
+            const code = step.preview.action.referralCode;
+            if (code) reportReferredClaims([signature], code);
           },
         });
       if (current()) onComplete(receipts);

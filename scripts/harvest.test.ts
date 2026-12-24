@@ -364,3 +364,32 @@ test("Raydium payouts show RAY for the canonical mint in details and totals", as
   assert.equal(items[0]?.amount, "0.05599 RAY");
   assert.deepEqual(rewardTotals({ raydium: { items } }).amounts, ["0.05599 RAY"]);
 });
+
+test("token referrals split in-kind only to an existing matching, unfrozen ATA", async () => {
+  const owner = key(), ref = key();
+  const { connection, add } = fixture();
+  for (const program of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+    const ata = (user: PublicKey) => getAssociatedTokenAddressSync(usd, user, false, program);
+    add(ata(wallet), token(usd, wallet, 0n), program);
+    const build = () => applyRewardFees(connection, owner, {
+      title: "Harvest", details: [], instructions: [], recheck: async () => {},
+      credits: [{ address: ata(owner), mint: usd, minimum: 1_000_000n }],
+    }, [{ label: "Reward", amount: "1 USDC", raw: 1_000_000n, decimals: 6, mint: USDC }],
+    { wallet: ref.toBase58(), code: "test", minimumLamports: 0n, shareBps: 4000 });
+    const frozen = token(usd, ref, 0n);
+    frozen[108] = 2;
+    for (const invalid of [null, frozen, token(usd, key(), 0n), token(wsol, ref, 0n)]) {
+      if (invalid) add(ata(ref), invalid, program);
+      const single = await build();
+      assert.equal(single.instructions.length, 1);
+      assert.equal(decodeTransferCheckedInstruction(single.instructions[0]!, program).data.amount, 35000n);
+    }
+    add(ata(ref), token(usd, ref, 0n), program);
+    const split = await build();
+    assert.equal(split.credits![0]!.minimum, 965000n);
+    assert.equal(split.referralCode, undefined);
+    const payments = split.instructions.map(ix => decodeTransferCheckedInstruction(ix, program));
+    assert.deepEqual(payments.map(p => p.data.amount), [21000n, 14000n]);
+    assert.ok(payments[1]!.keys.destination.pubkey.equals(ata(ref)));
+  }
+});

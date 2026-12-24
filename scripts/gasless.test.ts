@@ -415,8 +415,8 @@ function rewardFixture(amount: number, source: "pumpCreator" | "pump" = "pumpCre
   Object.assign(f.rpc, {
     getMinimumBalanceForRentExemption: async (space: number) => space ? 682_375 : 329_600,
     simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 33000, accounts: [
-      system(net + f.state.mismatch), system(f.state.payer.lamports - f.state.cost), system(4_000_000 + fee),
-      ...(empty ? [null] : []), post,
+      system(net + f.state.mismatch), system(f.state.payer.lamports - f.state.cost), system(4_000_000 + fee - f.state.share),
+      ...(empty ? [null] : []), post, ...(f.state.share ? [system(1_000_000 + f.state.share)] : []),
     ] } }),
   });
   const row = { source, items: [{ label: source, amount: "SOL", account: address, lamports: BigInt(amount) }] };
@@ -424,6 +424,27 @@ function rewardFixture(amount: number, source: "pumpCreator" | "pump" = "pumpCre
   const preview = () => prepareGasless(f.rpc, f.sponsor.publicKey, owner, f.accounts, null, closes, undefined, selection.rewards);
   return { ...f, preview, row, vault, post, ix, selection };
 }
+
+test("sponsored rewards share the full combined fee once and retain the 3x cost floor", async () => {
+  const ref = { wallet: key().toBase58(), shareBps: 2500 };
+  for (const [amount, empty] of [[1_000_000, false], [750_000, false], [321_130, true]] as const) {
+    const f = rewardFixture(amount, "pumpCreator", empty);
+    const base = await f.preview();
+    f.state.share = Math.min(Math.floor(base.fee / 4), base.fee - base.cost * 3);
+    const args = [f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts, ref] as const;
+    const plan = await prepareGasless(...args, f.selection.closes, undefined, f.selection.rewards);
+    assert.equal(plan.net, base.net);
+    assert.equal(plan.referralFee, f.state.share);
+    assert.ok(plan.fee - plan.referralFee >= plan.cost * 3);
+    const ix = plan.tx.message.compiledInstructions.at(-1)!;
+    assert.equal(plan.tx.message.staticAccountKeys[ix.accountKeyIndexes[1]!]!.toBase58(), ref.wallet);
+    assert.equal(Buffer.from(ix.data).readBigUInt64LE(4), BigInt(f.state.share));
+    plan.tx.sign([f.owner]);
+    await prepareGasless(...args, plan.tx);
+    await assert.rejects(prepareGasless(f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts,
+      { ...ref, wallet: key().toBase58() }, plan.tx));
+  }
+});
 
 test("tiny creator fees show the gross gap and can be combined with empty rent without double charging", async () => {
   const tiny = rewardFixture(321_130);

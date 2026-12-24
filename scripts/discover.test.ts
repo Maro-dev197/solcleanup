@@ -13,6 +13,30 @@ import { stakeBalances } from "../lib/discover/stake";
 import { accumulatorAddress, PUMP_AMM_PROGRAM_ID, PUMP_PROGRAM_ID } from "../lib/pump";
 
 const wallet = new PublicKey(FEE_WALLET);
+const partner = { wallet: Keypair.generate().publicKey.toBase58(), code: "partner", shareBps: 2500, minimumLamports: 0n };
+
+test("SOL referrals use exact amounts, capped rates and funded destinations", async () => {
+  const { solFeeTransfers, referralKey } = await import("../lib/feeSplit");
+  const owner = Keypair.generate().publicKey;
+  const fee = 9_007_199_254_740_999n;
+  const split = solFeeTransfers(owner, fee, { ...partner, shareBps: 10000 });
+  assert.equal(split.referralCode, partner.code);
+  const amounts = split.transfers.map(ix => SystemInstruction.decodeTransfer(ix).lamports);
+  assert.deepEqual(amounts, [fee - fee / 2n, fee / 2n]);
+  assert.equal(referralKey(owner, partner, new PublicKey(partner.wallet)), null);
+  for (const ref of [undefined, { ...partner, shareBps: 0 }, { ...partner, wallet: owner.toBase58() },
+    { ...partner, wallet: FEE_WALLET }, { ...partner, wallet: "invalid" }, { ...partner, minimumLamports: 329600n }]) {
+    const skipped = solFeeTransfers(owner, 4000n, ref);
+    assert.equal(skipped.referralCode, undefined);
+    assert.equal(skipped.transfers.length, 1);
+    const only = SystemInstruction.decodeTransfer(skipped.transfers[0]!);
+    assert.ok(only.toPubkey.equals(wallet) && only.lamports === 4000n);
+  }
+  assert.equal(solFeeTransfers(owner, 0n, partner).transfers.length, 0);
+  assert.equal(solFeeTransfers(owner, 3n, partner).referralCode, undefined);
+  assert.equal(solFeeTransfers(owner, 4000n, { ...partner, minimumLamports: 1000n }).transfers.length, 2);
+});
+
 function dataFor(size: number, hex: string) {
   const data = Buffer.alloc(size);
   data.set(Buffer.from(hex, "hex"));
@@ -647,6 +671,10 @@ test("SPL and Token-2022 recover only to the token owner and recheck the live so
       excess: item.excess, space: token.length, inRent: false };
     const fromTable = await buildRecovery(connection, owner, scanned);
     assert.deepEqual(fromTable.instructions, action.instructions);
+    const referred = await buildRecovery(connection, owner, scanned, partner);
+    assert.equal(referred.minimumGain, action.minimumGain);
+    assert.equal(referred.referralCode, partner.code);
+    assert.deepEqual(referred.instructions.slice(1).map(ix => SystemInstruction.decodeTransfer(ix).lamports), [2625n, 875n]);
     await assert.rejects(buildRecovery(connection, owner, { ...scanned, excess: scanned.excess + 1 }));
     assert.equal(action.instructions.length, 2);
     const transfer = SystemInstruction.decodeTransfer(action.instructions[1]!);
@@ -1081,6 +1109,17 @@ test("Pump cashback releases only its own reserve, once, with the matching claim
   assert.equal(separate.minimumGain, 640592n);
   const payment = SystemInstruction.decodeTransfer(separate.instructions.at(-1)!);
   assert.equal(payment.lamports, 23233n);
+  const referred = await rewardJobs(connection, owner, "pump", rows[0]!.items, scan)[0]!.build(partner);
+  assert.equal(referred.minimumGain, separate.minimumGain);
+  assert.equal(referred.referralCode, partner.code);
+  assert.deepEqual(referred.instructions.slice(-2).map(ix => SystemInstruction.decodeTransfer(ix).lamports), [17425n, 5808n]);
+  const [withRef] = makeBatches(accounts, owner, partner);
+  const totalFee = BigInt(withRef!.feeLamports) + 23233n;
+  const transfers = buildInstructions(owner, withRef!, 100000, 0).slice(-2).map(ix => SystemInstruction.decodeTransfer(ix));
+  assert.equal(transfers[0]!.lamports + transfers[1]!.lamports, totalFee);
+  assert.equal(transfers[1]!.lamports, totalFee / 4n);
+  assert.equal(transfers[1]!.toPubkey.toBase58(), partner.wallet);
+  assert.equal(withRef!.referralLamports, Number(totalFee / 4n));
   assert.equal(payment.toPubkey.toBase58(), FEE_WALLET);
   assert.throws(() => selectedJobs(connection, owner, scan, [], accounts, true));
   const [batch] = makeBatches(accounts, owner);
@@ -1291,11 +1330,11 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
   const mint = Buffer.alloc(82);
   mint[44] = 6;
   mint[45] = 1;
-  let platform = false;
+  let platform = false, hasFeeAta = false;
   let fallback = false, oversize = false;
   let compactTaker: string | null = null;
   const connection = rpc({
-    getMultipleAccountsInfo: async () => [token(input, owner), info(mint, program), platform ? token(output, wallet) : null],
+    getMultipleAccountsInfo: async () => [token(input, owner), info(mint, program), hasFeeAta ? token(output, wallet) : null],
     getMinimumBalanceForRentExemption: async () => 1000000,
   });
   t.mock.method(globalThis, "fetch", async (url: string) => {
@@ -1329,7 +1368,17 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
         accounts: keys.map((k, i) => ({ pubkey: k.toBase58(), isSigner: i === 0, isWritable: [1,2,10].includes(i) })) },
     });
   });
-  for (platform of [false, true]) {
+  for (hasFeeAta of [false, true]) {
+    platform = false;
+    const referred = await sweep(connection, owner, a, 80, partner);
+    const payments = referred.instructions.slice(-2).map(ix => SystemInstruction.decodeTransfer(ix));
+    assert.equal(referred.referralCode, partner.code);
+    assert.equal(referred.minimumGain, 965000n + 995000n - 29850n);
+    assert.equal(payments[0]!.lamports + payments[1]!.lamports, 35000n + 29850n);
+    assert.equal(payments[1]!.lamports, 64850n / 4n);
+    assert.equal(payments[1]!.toPubkey.toBase58(), partner.wallet);
+    await referred.recheck();
+    platform = hasFeeAta;
     const action = await sweep(connection, owner, a, 80);
     assert.equal(action.swapRentLamports, 965000);
     const fee = SystemInstruction.decodeTransfer(action.instructions.at(-1)!);
@@ -1355,4 +1404,52 @@ test("balance labels never round up to either swap threshold", async () => {
   assert.equal(formatBalanceUsd(0.05), "$0.05");
   assert.equal(formatBalanceUsd(0.07999), "<$0.08");
   assert.equal(formatBalanceUsd(0.08), "$0.08");
+});
+
+test("a combined cashback and rent review resolves one partner and records one SOL payout code", async t => {
+  const { ComputeBudgetProgram, SystemProgram } = await import("@solana/web3.js");
+  const { nativeCashbackInstruction } = await import("../lib/pump");
+  const { applyRewardFees } = await import("../lib/discover/rewardFees");
+  const { prepareReview } = await import("../lib/discover/prepareReview");
+  const { makeBatches, buildInstructions } = await import("../lib/close");
+  const owner = Keypair.generate().publicKey;
+  const stored = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: () => JSON.stringify({ code: partner.code, at: Date.now() }),
+  } });
+  t.after(() => {
+    if (stored) Object.defineProperty(globalThis, "localStorage", stored);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+  const lookup = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ code: partner.code, wallet: partner.wallet, shareBps: partner.shareBps }));
+  const connection = rpc({
+    getAccountInfo: async () => info(Buffer.alloc(0), SystemProgram.programId),
+    getLatestBlockhash: async () => ({ blockhash: USDC }),
+    getMultipleAccountsInfo: async () => [{ lamports: 1000000 }],
+    getFeeForMessage: async () => ({ value: 5000 }),
+    simulateTransaction: async () => ({ value: { err: null, accounts: [{ lamports: 2925000 }] } }),
+  });
+  const accounts = [{ address: Keypair.generate().publicKey.toBase58(), mint: USDC, kind: "token",
+    closable: true, lamports: 1000000, programId: TOKEN_PROGRAM_ID } as import("../lib/scan").ScannedAccount];
+  const { steps } = await prepareReview(connection, owner, [
+    { label: "Cashback", nativeCashback: true, build: async ref => applyRewardFees(connection, owner, {
+      title: "Cashback", details: [["Cashback", "0.001 SOL"]], minimumGain: 1000000n, recheck: async () => {},
+      instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: 400000 }), nativeCashbackInstruction(owner)],
+    }, [{ label: "Cashback", amount: "0.001 SOL", lamports: 1000000n }], ref) },
+    { label: "Rent", accounts, build: async ref => ({
+      title: "Rent", details: [], minimumGain: 965000n, recheck: async () => {}, referralCode: ref?.code,
+      instructions: buildInstructions(owner, makeBatches(accounts, owner, ref)[0]!, 100000, 10000),
+    }) },
+  ]);
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.equal(steps.length, 1);
+  const { action } = steps[0]!.preview;
+  assert.equal(action.referralCode, partner.code);
+  assert.equal(action.minimumGain, 1930000n);
+  const sent = action.instructions.filter(ix => ix.programId.equals(SystemProgram.programId))
+    .map(ix => SystemInstruction.decodeTransfer(ix));
+  const total = (dest: string) => sent.reduce((sum, t) => sum + (t.toPubkey.toBase58() === dest ? t.lamports : 0n), 0n);
+  assert.equal(total(partner.wallet), 17500n);
+  assert.equal(total(FEE_WALLET), 52500n);
 });

@@ -1,7 +1,8 @@
 import { type Connection, PublicKey } from "@solana/web3.js";
 import { buildInstructions, makeBatches, planClose, preflightCheck } from "../close";
 import { shortAddress } from "../format";
-import { reportReferredClaims, resolveReferrer, storedReferralCode } from "../referral";
+import type { ReviewReferral } from "../feeSplit";
+import { storedReferralCode } from "../referral";
 import type { ScanResult, ScannedAccount } from "../scan";
 import { protectDestinations, type RewardRow } from "./selection";
 import { refundable, type Source } from "./index";
@@ -20,8 +21,7 @@ export interface Job {
   accounts?: ScannedAccount[];
   nativeCashback?: boolean;
   includesCashback?: boolean;
-  build: () => Promise<Action>;
-  confirmed?: (signature: string) => void;
+  build: (referral?: ReviewReferral) => Promise<Action>;
 }
 
 export function rewardJobs(connection: Connection, owner: PublicKey, source: Source, items: Balance[], scan?: ScanResult): Job[] {
@@ -51,9 +51,9 @@ export function rewardJobs(connection: Connection, owner: PublicKey, source: Sou
   return [{
     label: item.label,
     nativeCashback: source === "pump" && !!item.lamports && !item.mint,
-    build: async () => {
+    build: async (referral) => {
       const action = await buildClaim();
-      return source === "stake" ? action : applyRewardFees(connection, owner, action, items);
+      return source === "stake" ? action : applyRewardFees(connection, owner, action, items, referral);
     },
   }];
 }
@@ -65,14 +65,13 @@ function rentJobs(connection: Connection, owner: PublicKey, accounts: ScannedAcc
     accounts: batch.accounts,
     includesCashback: batch.accounts.some((a) => !!a.pump?.cashbackLamports),
     label: "Reclaim rent",
-    build: async () => {
+    build: async (referral) => {
       const recheck = async () => {
         const [problem] = await preflightCheck(connection, owner, batch.accounts);
         if (problem) throw new ReviewError((problem.account.symbol || shortAddress(problem.account.address)) + " · " + problem.reason);
       };
       await recheck();
-      const referrer = code ? await resolveReferrer(code) : null;
-      const plan = await planClose(connection, owner, batch.accounts, undefined, referrer ?? undefined);
+      const plan = await planClose(connection, owner, batch.accounts, undefined, referral);
       const ready = plan.ready[0];
       requireCheck(ready && ready.accounts.length === batch.accounts.length, "The selected accounts couldn’t be closed together. Scan again.");
       const cashback = ready.accounts.find((a) => a.pump?.cashbackLamports)?.pump?.cashbackLamports ?? 0;
@@ -83,6 +82,7 @@ function rentJobs(connection: Connection, owner: PublicKey, accounts: ScannedAcc
         minimumGain: BigInt(ready.rentLamports - ready.feeLamports) + (payout?.net.lamports ?? 0n),
         rewardFees: payout ? [payout.fee] : undefined,
         rentFee: ready.feeLamports,
+        referralCode: ready.referralLamports ? referral?.code : undefined,
         closeCount: ready.accounts.reduce((n, account) => n + (account.kind === "cnft" ? 0 : 1 + (account.nft?.sources.length ?? 0)), 0),
         instructions: buildInstructions(owner, ready, ready.computeUnitLimit, ready.priorityMicroLamports),
         details: [
@@ -91,7 +91,6 @@ function rentJobs(connection: Connection, owner: PublicKey, accounts: ScannedAcc
         ],
       };
     },
-    confirmed: (signature) => { if (code) reportReferredClaims([signature], code); },
   }));
 }
 
