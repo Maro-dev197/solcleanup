@@ -30,10 +30,12 @@ programs directly to their maintainers.
   A burn permanently destroys the selected asset. Missing prices do not
   imply that a token has no value.
 - **Gasless cleanup** uses a dedicated server key to pay network fees.
-  The server verifies the owner's signature, reconstructs eligible empty
+  The server verifies the owner's signature, reconstructs eligible
   account closes from chain data and checks simulated balance changes before
-  reserving budget, co-signing and submitting. This path excludes swaps,
-  burns and reward claims. See [sponsor setup](README.md#optional-gasless-cleanup).
+  reserving budget, co-signing and submitting. Only empty closes and
+  explicitly reviewed USDC burns below 0.01 USDC total are eligible.
+  The server checks the SPL program, mint and exact raw balance for each
+  burn. See [sponsor setup](README.md#optional-gasless-cleanup).
 - **Server services** also read chain data, enforce rate limits, record
   referrals and provide authenticated admin functions. Keep database,
   session, server RPC and sponsor secrets out of client variables, Git,

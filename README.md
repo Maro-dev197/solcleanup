@@ -342,7 +342,9 @@ supabase/           database schema for referrals and rate limits
 
 ## Optional gasless cleanup
 
-A connected wallet below 10,000 lamports can review up to eight eligible empty SPL Token or Token-2022 accounts. The owner signs the closes and receives rent less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Burns, swaps, rewards, wrapped SOL and accounts requiring harvest are excluded. Proceeds must cover the minimum wallet balance.
+A connected wallet below 10,000 lamports can review up to eight eligible SPL Token or Token-2022 accounts. The owner signs the closes and receives rent less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Proceeds must cover the minimum wallet balance.
+
+Quick selection includes empty accounts only. Users can also select native Solana USDC accounts holding less than 0.01 USDC combined. The review requires explicit confirmation of the permanent burn. Each checked burn and close executes in the same transaction. Other token burns, swaps, rewards, wrapped SOL and accounts requiring harvest are excluded.
 
 1. Use a dedicated low-balance Solana fee payer. Keep its key separate from user, treasury and admin keys. Fund only the amount you are willing to spend on fees plus the account rent minimum.
 2. Netlify production builds read `NEXT_PUBLIC_SPONSOR_ADDRESS` from `netlify.toml`. When rotating the sponsor, update the public address there and in your local build environment. Set `GASLESS_SPONSOR_SECRET_KEY` as a production-only secret available to Functions. Use the dedicated sponsor's 64-byte Solana keypair encoded in Base58 or padded Base64. Never enter a recovery phrase. Keep the key out of chat, public variables, preview builds and online converters.

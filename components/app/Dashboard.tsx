@@ -67,7 +67,7 @@ function StatCard({ icon: Icon, label, children, foot, hero = false }: { icon: L
 import { ScanProgress } from "./ScanProgress";
 import { AccountTable, type Sort, type SortKey } from "./AccountTable";
 import { GaslessReview } from "./GaslessReview";
-import { LOW_BALANCE, MAX_SPONSORED, sponsorable } from "@/lib/gasless";
+import { LOW_BALANCE, MAX_SPONSORED, sponsorable, sponsorableSelection } from "@/lib/gasless";
 import { claimMethods } from "@/lib/walletBatch";
 import { CloseFlow } from "./CloseFlow";
 import { ClaimResultView, ResultView } from "./ResultView";
@@ -161,6 +161,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const [sort, setSort] = useState<Sort>({ key: "status", dir: "asc" });
   const [page, setPage] = useState(0);
   const [sponsor, setSponsor] = useState<PublicKey | null>(null);
+  const [checkingSponsor, setCheckingSponsor] = useState(false);
   const [gasless, setGasless] = useState<ScannedAccount[] | null>(null);
   const [balance, setBalance] = useState<number | null>(null);
 
@@ -212,6 +213,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   useEffect(() => {
     setBalance(null);
     setSponsor(null);
+    setCheckingSponsor(false);
     if (sample || !publicKey || !result) return;
     let live = true;
     connection
@@ -221,11 +223,13 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
         setBalance(b);
         const address = process.env.NEXT_PUBLIC_SPONSOR_ADDRESS;
         if (!canSign || b >= LOW_BALANCE || !address) return;
+        setCheckingSponsor(true);
         const res = await fetch("/api/gasless", { cache: "no-store", signal: AbortSignal.timeout(5000) }).catch(() => null);
         const data = res?.ok ? await res.json().catch(() => null) : null;
         if (live && data?.sponsor === address) setSponsor(parseAddress(address));
       })
-      .catch(() => live && setBalance(null));
+      .catch(() => live && setBalance(null))
+      .finally(() => { if (live) setCheckingSponsor(false); });
     return () => {
       live = false;
     };
@@ -273,8 +277,8 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const eligibleEmpty = offerGasless ? accounts.filter(sponsorable).sort((a, b) => b.lamports - a.lamports).slice(0, MAX_SPONSORED) : [];
   // Keep the standalone Refundable rent amount in sync with its actual batch.
   const rent = rentResult(offerGasless ? eligibleEmpty : accounts.filter(a => !a.pump?.cashbackLamports));
-  const gaslessReady = offerGasless && !chosen.length && selectedAccounts.length > 0 &&
-    selectedAccounts.length <= MAX_SPONSORED && selectedAccounts.every(sponsorable);
+  const gaslessReady = offerGasless && !chosen.length && !swaps.length && !skipped.length && sponsorableSelection(selectedAccounts);
+  const hasUsdcDust = offerGasless && accounts.some(a => a.burn && sponsorableSelection([a]));
   const estimatedSol = gaslessReady ? gaslessQuote(selection.reclaimableLamports).net : demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
   const hasActions = hasTableActions(accounts, claims);
   const hasSelection = selection.closable + chosen.length > 0;
@@ -288,6 +292,11 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const separateAmounts = rewardsOnly ? chosenAmounts : tokenRewards;
   const chosenValue = rewardUsd(chosenItems, prices);
   const insufficientSol = balance !== null && hasSelection && balance < LOW_BALANCE && !gaslessReady;
+  const gaslessHint = checkingSponsor ? "Checking gasless availability…"
+    : !sponsor ? "Gasless cleanup unavailable. Rescan or add SOL for network fees."
+    : !offerGasless ? "Gasless cleanup requires a wallet that supports signing before submission."
+    : selectedAccounts.length > MAX_SPONSORED ? `Select up to ${MAX_SPONSORED} accounts for gasless cleanup.`
+    : "For gasless cleanup, select only eligible empty accounts or less than 0.01 USDC in total. Other actions require SOL.";
 
   const toggle = useCallback((address: string) => {
     setSelected((prev) => {
@@ -473,14 +482,14 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             </StatCard>
           </section>
 
-          {eligibleEmpty.length > 0 && (
+          {(eligibleEmpty.length > 0 || hasUsdcDust) && (
             <section aria-label="Gasless cleanup" className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent/30 bg-raised p-5">
               <div className="min-w-0 flex-1 basis-64">
                 <h2 className="text-16 font-medium text-hi">Gasless cleanup</h2>
-                <p className="mt-1 text-14 text-mid">SolCleanup pays the network fee for up to {MAX_SPONSORED} eligible empty accounts.
-                  The service fee comes out of recovered rent. Rescan afterwards to use your SOL for other actions.</p>
+                <p className="mt-1 text-14 text-mid">SolCleanup pays the network fee for up to {MAX_SPONSORED} eligible accounts.
+                  The service fee comes out of recovered rent. {hasUsdcDust && "You can also select USDC below 0.01 in total. You must confirm the permanent burn before closing."}</p>
               </div>
-              {!gaslessReady && <Button disabled={busy} onClick={() => {
+              {!gaslessReady && eligibleEmpty.length > 0 && <Button disabled={busy} onClick={() => {
                 setSelected(new Set(eligibleEmpty.map(a => a.address)));
                 setFilter("empty");
                 setPage(0);
@@ -683,9 +692,9 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                   {swapCount > 0 && <span className="text-accent-ink"> · {plural(swapCount, "swap")} to review</span>}
                   {selection.burns > 0 && <span className="text-warn"> · burns {selection.burns} {selection.burns === 1 ? "token" : "tokens"}</span>}
                   {gaslessReady && <span className="text-accent-ink"> · network fee covered</span>}
-                  {insufficientSol && <span className="text-warn">{eligibleEmpty.length ? " · select empty accounts only for gasless cleanup" : " · add SOL for network fees"}</span>}
                   {demo ? " · Demo" : readOnly && " · read-only preview"}
                 </p>
+                {insufficientSol && canSign && <p className="mt-1 text-12 text-warn">{gaslessHint}</p>}
                 {!demo && !readOnly && selection.feeLamports > 0 && !selection.burns && !swapCount && !chosen.length && !gaslessReady && (
                   <p className="mt-1 text-12 text-mid">
                     Service fee included.{" "}

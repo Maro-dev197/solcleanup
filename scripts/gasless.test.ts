@@ -4,7 +4,9 @@ import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { type Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../lib/config";
-import { MAX_SPONSORED, prepareGasless, sponsorable } from "../lib/gasless";
+import { MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
+import { USDC } from "../lib/discover/balances";
+import { defaultSelection } from "../lib/discover/selection";
 import { feeFor, type ScannedAccount } from "../lib/scan";
 import { gaslessQuote } from "../lib/cleanup";
 import { parseSponsorKey, submitGasless } from "../lib/server/gasless";
@@ -66,6 +68,89 @@ function fixture(count = 1) {
   }, async () => allow);
   return { owner, sponsor, accounts, state, rpc, sources, prepare, submit, net, fee };
 }
+
+function usdcFixture(raw = 100n) {
+  const f = fixture();
+  const source = f.sources[0]!;
+  new PublicKey(USDC).toBuffer().copy(source.data);
+  source.data.writeBigUInt64LE(raw, 64);
+  const row = {
+    address: f.accounts[0]!, kind: "token", programId: TOKEN_PROGRAM_ID, mint: USDC,
+    symbol: "USDC", decimals: 6, amountRaw: String(raw), uiAmount: Number(raw) / 1e6,
+    valueUsd: Number(raw) / 1e6, lamports: source.lamports, burn: true, closable: true, status: "dust",
+  } as ScannedAccount;
+  const preview = () => prepareGasless(f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts, null, [row]);
+  return { ...f, row, source, preview };
+}
+
+test("zero SOL and 0.0001 USDC require a manual selection and an exact checked burn before closing", async () => {
+  const f = usdcFixture();
+  assert.equal(defaultSelection([f.row], []).size, 0);
+  assert.equal(sponsorable(f.row), false);
+  assert.ok(sponsorableSelection([f.row]));
+  await assert.rejects(f.prepare());
+  const plan = await f.preview();
+  assert.equal(plan.burnRaw, 100n);
+  assert.equal(plan.net, f.net);
+  assert.equal(plan.fee, f.fee);
+  const message = plan.tx.message;
+  const burn = message.compiledInstructions[2]!;
+  assert.equal(message.staticAccountKeys[burn.programIdIndex]?.toBase58(), TOKEN_PROGRAM_ID);
+  assert.deepEqual(burn.accountKeyIndexes.map(i => message.staticAccountKeys[i]!.toBase58()),
+    [f.row.address, USDC, f.owner.publicKey.toBase58()]);
+  assert.equal(burn.data[0], 15); // BurnChecked
+  assert.equal(Buffer.from(burn.data).readBigUInt64LE(1), 100n);
+  assert.equal(burn.data[9], 6);
+  assert.equal(message.compiledInstructions[3]!.data[0], 9); // CloseAccount
+  plan.tx.sign([f.owner]);
+  await f.submit(plan.tx);
+  assert.equal(f.state.sent.length, 1);
+});
+
+test("gasless rejects changed USDC amounts before review and after signing", async () => {
+  for (const raw of [0n, 101n, 10_000n]) {
+    const f = usdcFixture();
+    const { tx } = await f.preview();
+    tx.sign([f.owner]);
+    f.source.data.writeBigUInt64LE(raw, 64);
+    await assert.rejects(f.preview());
+    await assert.rejects(f.submit(tx));
+    assert.equal(f.state.sent.length, 0);
+  }
+  const f = usdcFixture();
+  const { tx } = await f.preview();
+  tx.message.compiledInstructions[2]!.data[1] = 1;
+  tx.sign([f.owner]);
+  await assert.rejects(f.submit(tx));
+  assert.equal(f.state.sent.length, 0);
+});
+
+test("gasless USDC limit applies to the whole selection and excludes lookalikes and non-burn actions", async () => {
+  const { row } = usdcFixture(5000n);
+  assert.ok(!sponsorableSelection([row, { ...row, address: key().toBase58() }]));
+  assert.ok(sponsorableSelection([usdcFixture(9999n).row]));
+  for (const patch of [{ mint: key().toBase58() }, { programId: TOKEN_2022_PROGRAM_ID },
+    { amountRaw: "10000" }, { status: "protected" }, { burn: false }, { frozen: true },
+    { decimals: 5 }, { valueUsd: 0.05 }, { kind: "nft" }, { harvest: true }, { closable: false }]) {
+    assert.ok(!sponsorableSelection([{ ...row, ...patch } as ScannedAccount]));
+  }
+  for (const change of ["mint", "program", "cap", "combined"]) {
+    const f = usdcFixture();
+    const { tx } = await f.preview();
+    tx.sign([f.owner]);
+    if (change === "mint") key().toBuffer().copy(f.source.data);
+    if (change === "program") f.source.owner = new PublicKey(TOKEN_2022_PROGRAM_ID);
+    if (change === "cap") f.source.data.writeBigUInt64LE(10_000n, 64);
+    if (change === "combined") {
+      f.accounts.push(key().toBase58());
+      const data = Buffer.from(f.source.data);
+      data.writeBigUInt64LE(9900n, 64);
+      f.sources.push({ ...f.source, data });
+    }
+    await assert.rejects(f.submit(tx), change === "combined" ? /less than/ : /details changed/);
+    assert.equal(f.state.sent.length, 0);
+  }
+});
 
 test("sponsored closes charge 5% once, standard closes stay at 3.5%, and stale quotes are rejected", async () => {
   const f = fixture();

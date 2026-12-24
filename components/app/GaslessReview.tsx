@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/Button";
 import { ReviewScreen, ServiceFeeNotice } from "./ReviewScreen";
 import { GASLESS_FEE_PERCENT_LABEL } from "@/lib/config";
 import { sol } from "@/lib/discover/transaction";
+import { units } from "@/lib/discover/balances";
 import type { ClaimReceipt } from "@/lib/discover/receipts";
 import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
@@ -19,9 +20,7 @@ import { claimMethods } from "@/lib/walletBatch";
 async function preview(connection: Connection, sponsor: PublicKey, owner: PublicKey, selection: ScannedAccount[]) {
   const code = storedReferralCode();
   const referral = code ? await resolveReferrer(code) : null;
-  const plan = await prepareGasless(connection, sponsor, owner, selection.map(a => a.address), referral);
-  check(plan.rows.every((row, i) => row.mint === selection[i]?.mint &&
-    row.lamports === selection[i]?.lamports && row.programId === selection[i]?.programId));
+  const plan = await prepareGasless(connection, sponsor, owner, selection.map(a => a.address), referral, selection);
   return { ...plan, code: referral ? code : null };
 }
 
@@ -46,11 +45,14 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
   const [error, setError] = useState("");
   const [phase, setPhase] = useState("");
   const [signature, setSignature] = useState("");
+  const [acceptedBurn, setAcceptedBurn] = useState(false);
   const locked = useRef(false);
   const active = useRef(false);
   useEffect(() => {
     let current = true;
     active.current = true;
+    setPlan(undefined);
+    setAcceptedBurn(false);
     void preview(connection, sponsor, owner, selection)
       .then(p => { if (current) setPlan(p); })
       .catch(e => { if (current) setError(e instanceof GaslessError ? e.message : "Couldn’t verify these accounts. Rescan and try again."); });
@@ -58,7 +60,7 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
   }, [connection, sponsor, owner, selection]);
 
   async function approve() {
-    if (!plan || locked.current || !wallet.publicKey?.equals(owner)) return;
+    if (!plan || (plan.burnRaw > 0n && !acceptedBurn) || locked.current || !wallet.publicKey?.equals(owner)) return;
     locked.current = true;
     let sent = false;
     try {
@@ -96,19 +98,25 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
     }
   }
 
-  return <ReviewScreen open title="Gasless cleanup" description={shortAddress(owner.toBase58()) + " · " + plural(selection.length, "empty account")}
+  const burning = !!plan?.burnRaw;
+  return <ReviewScreen open title={burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
+    description={shortAddress(owner.toBase58()) + " · " + plural(selection.length, "account")}
     dismissible={!phase} onClose={() => onClose(!!error)}
     actions={!phase && <>
       <Button variant="ghost" onClick={() => onClose(!!error)}>{error ? "Rescan" : "Cancel"}</Button>
-      {!error && <Button variant="primary" disabled={!plan} onClick={approve}>Confirm in wallet</Button>}
+      {!error && <Button variant={burning ? "danger" : "primary"} disabled={!plan || (burning && !acceptedBurn)}
+        onClick={approve}>{burning ? "Review burn in wallet" : "Confirm in wallet"}</Button>}
     </>}>
     {error ? <p role="alert" className="text-14 text-warn">{error}</p> :
       phase || !plan ? <p role="status" className="text-14 text-mid">{phase || "Checking accounts and simulating cleanup…"}</p> :
       <div className="space-y-4 text-14">
-        <p className="text-mid">Close only these empty accounts. SolCleanup pays the network fee. No tokens will be burned or swapped.</p>
-        <ul className="divide-y divide-line">{selection.map(a =>
-          <li key={a.address} className="flex justify-between gap-3 py-2">
-            <span className="truncate">{a.symbol || shortAddress(a.mint)} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
+        <p className="text-mid">{burning
+          ? "The selected USDC will be permanently destroyed before closing the accounts. You receive SOL from the account deposits only."
+          : "Only empty accounts will close. No tokens will be burned or swapped."} SolCleanup pays the network fee.</p>
+        <ul className="divide-y divide-line">{plan.rows.map((a, i) =>
+          <li key={a.address} className="flex flex-wrap justify-between gap-2 py-2">
+            <span className="break-words">{a.amount > 0n ? <strong className="text-warn">Burn {units(a.amount, 6)} USDC</strong> :
+              selection[i]?.symbol || shortAddress(a.mint)} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
             <span className="font-mono text-12">{sol(a.lamports)}</span>
           </li>)}</ul>
         <dl className="grid grid-cols-[1fr_auto] gap-2 text-mid [&_dd]:text-right [&_dd]:font-mono">
@@ -116,6 +124,11 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
           <dt>Your network fee</dt><dd>0 SOL</dd>
         </dl>
         <ServiceFeeNotice rows={[["Gasless cleanup · " + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
+        {burning && <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-warn/40 p-3 text-warn">
+          <input type="checkbox" className="mt-0.5 size-4 shrink-0" checked={acceptedBurn}
+            onChange={e => setAcceptedBurn(e.target.checked)} />
+          I agree to permanently burn {units(plan.burnRaw, 6)} USDC.
+        </label>}
         <div className="rounded-xl border border-line bg-overlay p-4">
           <p className="text-12 text-mid">You receive</p>
           <p className="font-mono text-20 text-accent-ink">+{sol(plan.net)}</p>

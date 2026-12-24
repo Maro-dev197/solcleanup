@@ -483,15 +483,17 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
             <Section id="gasless" wallet={{ label: "Your network fee", value: "0 SOL" }}>
               <p>
                 If your wallet has little or no SOL, look for <strong className="font-medium text-hi">Gasless cleanup</strong> in App.
-                When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible empty token accounts.
+                When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible token accounts.
                 The gasless fee is <strong className="font-medium text-hi">{GASLESS_FEE_PERCENT_LABEL} of recovered rent</strong>.
                 It replaces the standard {FEE_PERCENT_LABEL} fee.
               </p>
               <GaslessExample count={sponsoredCount} limit={maxSponsored} onChange={setSponsoredCount} />
               <ol className="list-decimal space-y-2 pl-5 marker:text-accent-ink">
                 <li>Use the card’s selection button if it appears. It replaces your selection with eligible empty accounts only.</li>
+                <li>To close an account holding a tiny USDC balance, select it manually. The combined balance must be below 0.01 USDC.
+                  Confirm the exact amount to burn. Burning permanently destroys the USDC and returns only the account’s SOL deposit after fees.</li>
                 <li>Slide to review gasless cleanup. Check the addresses and net SOL. Choose “View fee breakdown in Docs” to see the charge before signing.</li>
-                <li>After confirmation, rescan to review other actions. Rewards, swaps, burns and OpenOrders closures require a separate transaction.</li>
+                <li>After confirmation, rescan to review other actions. Rewards, swaps, other burns and OpenOrders closures require a separate transaction.</li>
               </ol>
             </Section>
 
