@@ -89,14 +89,6 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
         (expected.isAccountSigner(i) && i !== j)) return false;
     indices.push(j);
   }
-  const guards = actual.compiledInstructions.slice(expected.compiledInstructions.length);
-  if (Boolean(guards.length) !== Boolean(added) || !guards.every(ix => {
-    const target = ix.accountKeyIndexes[0];
-    return ix.programIdIndex === programIndex && isWalletAssertion(ix.data, ix.accountKeyIndexes.length) &&
-      target !== undefined && target !== programIndex &&
-      target < keys.length + expected.numAccountKeysFromLookups;
-  })) return false;
-
   // Lookup tables must remain byte-identical. Their loaded keys follow all
   // static keys, so only an added guard key shifts loaded indices.
   const remap = (i: number) => i < oldKeys.length ? indices[i]! : i + added;
@@ -106,7 +98,31 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
     ix.programIdIndex = remap(ix.programIdIndex);
     ix.accountKeyIndexes = ix.accountKeyIndexes.map(remap);
   }
-  expected.compiledInstructions.push(...guards);
+  // A Pump claim already includes a Lighthouse balance assertion. Phantom
+  // can insert more using the same key. Match the reviewed instructions in
+  // order, including every original assertion, and admit only additional
+  // single-target checks. Never edit the message returned by the wallet.
+  const guard = positions.get(lighthouse);
+  const reviewed = expected.compiledInstructions;
+  const extra = actual.compiledInstructions.length - reviewed.length;
+  if (extra < 0 || (added && !extra)) return false;
+  if (extra) {
+    if (guard === undefined || actual.isAccountSigner(guard) || actual.isAccountWritable(guard)) return false;
+    let inserted = 0;
+    for (const [i, ix] of actual.compiledInstructions.entries()) {
+      if (ix.programIdIndex !== guard) continue;
+      const originalGuard = reviewed[i];
+      if (originalGuard?.programIdIndex === guard &&
+          originalGuard.accountKeyIndexes.length === ix.accountKeyIndexes.length &&
+          originalGuard.accountKeyIndexes.every((k, j) => k === ix.accountKeyIndexes[j]) &&
+          Buffer.from(originalGuard.data).equals(Buffer.from(ix.data))) continue;
+      const target = ix.accountKeyIndexes[0];
+      if (++inserted > extra || !isWalletAssertion(ix.data, ix.accountKeyIndexes.length) ||
+          target === undefined || target === guard || target >= keys.length + expected.numAccountKeysFromLookups) return false;
+      reviewed.splice(i, 0, ix);
+    }
+    if (inserted !== extra) return false;
+  }
   return bytes.equals(Buffer.from(expected.serialize()));
 }
 
@@ -163,14 +179,11 @@ export function walletDifference(original: Buffer, signed: VersionedTransaction)
       !before.entries.every((ix, i) => ix === expected.compiledInstructions[i])) return;
   const refreshedBlockhash = actual.recentBlockhash !== expected.recentBlockhash ? actual.recentBlockhash : undefined;
   actual.recentBlockhash = expected.recentBlockhash;
-  // Wallet assertions may precede the claim. Only move a newly added guard
-  // program in this comparison. matchesReview checks each opcode and target.
-  const guard = expected.staticAccountKeys.some(k => k.toBase58() === lighthouse) ? -1 :
-    actual.staticAccountKeys.findIndex(k => k.toBase58() === lighthouse);
+  // Preserve the relative order of all non-budget instructions. In particular,
+  // the vault guard must still execute before the claim it protects.
   actual.compiledInstructions = [
     ...before.entries.map(ix => ({ ...ix, programIdIndex: after.index })),
-    ...actual.compiledInstructions.filter(ix => ix.programIdIndex !== after.index && ix.programIdIndex !== guard),
-    ...actual.compiledInstructions.filter(ix => ix.programIdIndex === guard),
+    ...actual.compiledInstructions.filter(ix => ix.programIdIndex !== after.index),
   ];
   if (!matchesReview(original, new VersionedTransaction(actual))) return;
   return { priorityDelta: after.priority - before.priority, refreshedBlockhash,

@@ -139,6 +139,9 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
       if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: recovery ? "Stranded SOL recovered" : batch ? "Gasless SOL claim" : "Gasless cleanup",
         accounts: closes.length, netLamports: plan.net, estimated: true, tokenPayout: false });
     } catch (e) {
+      // A local rejection cannot have broadcast. Discard the wallet-mutated
+      // plan, keep the selection, and build a fresh preview on the next slide.
+      if (!sent) setPlan(undefined);
       setPhase("");
       setError(e instanceof GaslessError ? e.message : sent ? "Check your wallet history before retrying. Confirmation is unavailable." :
         isUserRejection(e) ? "Approval cancelled. Nothing was sent." : "The wallet couldn’t sign this cleanup. Nothing was sent.");

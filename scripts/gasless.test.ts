@@ -5,7 +5,9 @@ import { ed25519 } from "@noble/curves/ed25519";
 import { type Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../lib/config";
 import { accumulatorAddress, createClosePumpRewardsInstruction, fetchPumpRewards, nativeRewardInstruction, PUMP_PROGRAM_ID, PUMP_PROGRAMS } from "../lib/pump";
-import { batchGross, batchRequest, gaslessBatch, rewardShortfall, MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
+import { batchGross, batchRequest, gaslessBatch, verifyGaslessMessage, rewardShortfall, MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
+import { vaultBalanceGuard } from "../lib/walletClose";
+import { lighthouse } from "../lib/walletBatch";
 import { USDC } from "../lib/discover/balances";
 import { defaultSelection, bulkEligible, protectDestinations, recoveryRows, rewardRows, toggleSelection } from "../lib/discover/selection";
 import { feeFor, type ScannedAccount } from "../lib/scan";
@@ -504,6 +506,69 @@ test("sponsorship off by default, cross-origin requests refused and missing shar
   assert.equal(f.state.sent.length, 0);
 });
 
+// Phantom can reuse the Lighthouse key that already protects the cashback vault.
+function addWalletCheck(tx: VersionedTransaction, minimum: number) {
+  const message = tx.message;
+  const programIdIndex = message.staticAccountKeys.findIndex(key => key.toBase58() === lighthouse);
+  assert.ok(programIdIndex >= 0);
+  const { data } = vaultBalanceGuard(message.staticAccountKeys[1]!, BigInt(minimum));
+  message.compiledInstructions.push({ programIdIndex, accountKeyIndexes: [1], data });
+}
+
+test("Phantom can request more compute within the sponsor fee cap, never above it", async () => {
+  const f = rewardFixture(1_400_000, "pump");
+  const { tx, net } = await f.preview();
+  const original = Buffer.from(tx.message.serialize());
+  addWalletCheck(tx, net);
+  const ix = tx.message.compiledInstructions;
+  const units = Buffer.from(ix[0]!.data);
+  units.writeUInt32LE(250_000, 1);
+  ix[0]!.data = units;
+  const price = Buffer.from(ix[1]!.data);
+  ix[1]!.data = price;
+  price.writeBigUInt64LE(40_001n, 1);
+  assert.throws(() => verifyGaslessMessage(original, tx), /priority fee/);
+  tx.sign([f.owner]);
+  await assert.rejects(f.submit(tx), /priority fee/);
+  assert.equal(f.state.sent.length, 0);
+  price.writeBigUInt64LE(40_000n, 1);
+  verifyGaslessMessage(original, tx);
+  tx.sign([f.owner]);
+  f.state.cost = 20_000;
+  await f.submit(tx);
+  assert.equal(f.state.sent.length, 1);
+});
+
+test("gasless wallet assertions can share Lighthouse, but cannot replace the reviewed guard or change the payout", async () => {
+  const f = rewardFixture(900_000, "pump");
+  const { tx, net } = await f.preview();
+  const original = Buffer.from(tx.message.serialize());
+  addWalletCheck(tx, net);
+  const ix = tx.message.compiledInstructions;
+  ix.unshift({ ...ix.at(-1)!, data: vaultBalanceGuard(f.owner.publicKey, 0n).data });
+  const signed = Buffer.from(tx.message.serialize());
+  verifyGaslessMessage(original, tx);
+  assert.deepEqual(Buffer.from(tx.message.serialize()), signed);
+  for (const change of ["removed", "moved", "amount", "target", "extra", "write", "sponsor", "price"]) {
+    const altered = VersionedTransaction.deserialize(tx.serialize());
+    const ops = altered.message.compiledInstructions;
+    if (change === "removed") ops.splice(3, 1);
+    if (change === "moved") ops.splice(4, 0, ops.splice(3, 1)[0]!);
+    if (change === "amount") ops[3]!.data[3] = ops[3]!.data[3]! ^ 1;
+    if (change === "target") ops[3]!.accountKeyIndexes[0] = 1;
+    if (change === "extra") ops.push(ops[5]!);
+    if (change === "write") ops[0]!.data[0] = 0;
+    if (change === "sponsor") ops[0]!.accountKeyIndexes[0] = 0;
+    if (change === "price") ops[2]!.data[5] = 1;
+    altered.sign([f.owner]);
+    await assert.rejects(f.submit(altered), change);
+  }
+  assert.equal(f.state.sent.length, 0);
+  tx.sign([f.owner]);
+  await f.submit(tx);
+  assert.deepEqual(Buffer.from(f.state.sent[0]!.message.serialize()), signed);
+});
+
 test("zero SOL selects cashback, both Pump rents and stranded SOL once without burning PUMP or a cNFT", async () => {
   const f = fixture(1);
   const owner = f.owner.publicKey;
@@ -554,6 +619,9 @@ test("zero SOL selects cashback, both Pump rents and stranded SOL once without b
   const plan = await preview();
   assert.equal(plan.net, 3_278_845);
   assert.equal(plan.fee, 172_570);
+  const original = Buffer.from(plan.tx.message.serialize());
+  addWalletCheck(plan.tx, plan.net);
+  verifyGaslessMessage(original, plan.tx);
   assert.equal(plan.burnRaw, 0n);
   plan.tx.sign([f.owner]);
   const send = (ops: unknown) => submitGasless(f.rpc, f.sponsor, {

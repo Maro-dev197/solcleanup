@@ -136,9 +136,12 @@ export function verifyPartial(tx: VersionedTransaction, sponsor: PublicKey, owne
 
 export function verifyGaslessMessage(expected: Buffer, tx: VersionedTransaction) {
   const diff = walletDifference(expected, tx);
-  check(diff && (diff.changedLimit ?? UNITS) <= UNITS &&
-    diff.priorityDelta + BigInt(UNITS * PRICE / 1e6) <= BigInt(MAX_SPONSOR_FEE - LOW_BALANCE),
-    "Your wallet changed the cleanup or exceeded the sponsored network fee limit.");
+  check(diff, "Your wallet changed the cleanup instructions or accounts. Nothing was submitted to Solana. Check the selected items before trying again.");
+  // The wallet may raise the compute limit to run its own assertions. The
+  // protocol limit is checked by walletDifference. Bound the resulting cost
+  // here, then quote and simulate the exact signed message before co-signing.
+  check(BigInt(defaultCost) + diff.priorityDelta <= BigInt(MAX_SPONSOR_FEE),
+    "The wallet’s priority fee exceeds the sponsored limit. Nothing was submitted to Solana. Try a lower priority fee or use a funded wallet.");
 }
 
 // A load-balanced RPC can return a node behind the latest confirmed slot.
