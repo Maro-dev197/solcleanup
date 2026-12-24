@@ -5,7 +5,7 @@
  * bar, and the close flow. Defaults to verified rewards and empty accounts.
  */
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
-import type { PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, ChevronLeft, ChevronRight, Layers, ListChecks, RotateCw, Wallet, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
@@ -16,14 +16,14 @@ import { rewardJobs, selectedJobs, type Job } from "@/lib/discover/review";
 import { refundable, rentResult, type Source } from "@/lib/discover";
 import { type Balance } from "@/lib/discover/balances";
 import { balanceAmounts, netRewards, rewardTotals } from "@/lib/discover/totals";
-import { defaultSelection, hasTableActions, protectDestinations, rewardRows, rewardUsd, rowKey, type TableRow, type RewardRow } from "@/lib/discover/selection";
+import { bulkEligible, recoveryRows, toggleSelection, defaultSelection, hasTableActions, protectDestinations, rewardRows, rewardUsd, rowKey, type TableRow, type RewardRow } from "@/lib/discover/selection";
 import { fetchPrices } from "@/lib/market";
 import { PUMP_AMM_PROGRAM_ID } from "@/lib/pump";
 import { sol } from "@/lib/discover/transaction";
 import { Rewards, sourceInfo } from "@/components/scan/Rewards";
 import { Review } from "@/components/scan/Review";
-import type { Stranded } from "@/lib/excess";
-import { buildRecovery } from "@/lib/discover/stranded";
+import { recoveryQuote, type Stranded } from "@/lib/excess";
+import { buildRecovery, type Recovery } from "@/lib/discover/stranded";
 import { setupRewardAccounts } from "@/lib/discover/rewardFees";
 import { ExtraAssets } from "./ExtraAssets";
 import { buildAssetAction } from "@/lib/discover/extraAssets";
@@ -73,12 +73,13 @@ import { CloseFlow } from "./CloseFlow";
 import { ClaimResultView, ResultView } from "./ResultView";
 import type { ClaimReceipt } from "@/lib/discover/receipts";
 
-type Filter = "ready" | "rewards" | "all" | "empty" | "burn" | "dust" | "protected" | "nfts" | "cnfts";
+type Filter = "stranded" | "ready" | "rewards" | "all" | "empty" | "burn" | "dust" | "protected" | "nfts" | "cnfts";
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: "all", label: "All" },
   { key: "ready", label: "Ready" },
   { key: "rewards", label: "Rewards" },
+  { key: "stranded", label: "Stranded SOL" },
   { key: "empty", label: "Empty" },
   { key: "burn", label: "Burn" },
   { key: "nfts", label: "NFTs" },
@@ -105,13 +106,13 @@ const statusRank = { empty: 0, dust: 1, protected: 2 } as const;
 
 function sortRows(rows: TableRow[], sort: Sort, prices: Map<string, number>) {
   const dir = sort.dir === "asc" ? 1 : -1;
-  const name = (a: TableRow) => a.kind === "reward" ? sourceInfo(a.source).title : a.symbol || a.mint;
-  const rank = (a: TableRow) => a.kind === "reward" ? -1 : statusRank[a.status];
-  const rent = (a: TableRow) => a.kind === "reward" ? 0 : a.lamports;
-  const value = (a: TableRow) => (a.kind === "reward" ? rewardUsd(a.items, prices) : a.valueUsd) ?? -1;
+  const name = (a: TableRow) => a.kind === "stranded" ? "Stranded SOL" : a.kind === "reward" ? sourceInfo(a.source).title : a.symbol || a.mint;
+  const rank = (a: TableRow) => a.kind === "stranded" ? -2 : a.kind === "reward" ? -1 : statusRank[a.status];
+  const rent = (a: TableRow) => "id" in a ? 0 : a.lamports;
+  const value = (a: TableRow) => a.kind === "stranded" ? a.item.excess / 1e9 * (prices.get(WSOL_MINT) ?? 0) : (a.kind === "reward" ? rewardUsd(a.items, prices) : a.valueUsd) ?? -1;
   const by: Record<SortKey, (a: TableRow, b: TableRow) => number> = {
     token: (a, b) => name(a).localeCompare(name(b)),
-    balance: (a, b) => a.kind === "reward" || b.kind === "reward" ? rank(a) - rank(b) : a.uiAmount - b.uiAmount,
+    balance: (a, b) => "id" in a || "id" in b ? rank(a) - rank(b) : a.uiAmount - b.uiAmount,
     value: (a, b) => value(a) - value(b),
     rent: (a, b) => rent(a) - rent(b),
     status: (a, b) => rank(a) - rank(b),
@@ -120,6 +121,7 @@ function sortRows(rows: TableRow[], sort: Sort, prices: Map<string, number>) {
 }
 
 const fmtSol = (n: number) => formatSol(n);
+const fmtRecovery = (n: number) => formatSol(n, 9);
 
 type ClaimDemo = {
   scan: Extract<ScanState, { status: "done" }> & { selected: Set<string> };
@@ -135,7 +137,8 @@ type ClaimDemo = {
 export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   owner: PublicKey; readOnly?: boolean; demo?: ClaimDemo;
 }) {
-  const publicKey = ownerKey;
+  const owner = ownerKey.toBase58();
+  const publicKey = useMemo(() => new PublicKey(owner), [owner]);
   const { connection } = useConnection();
   const sample = demo?.scan;
   const { state, scan } = useScan(sample ? null : publicKey);
@@ -162,13 +165,15 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const [page, setPage] = useState(0);
   const [sponsor, setSponsor] = useState<PublicKey | null>(null);
   const [checkingSponsor, setCheckingSponsor] = useState(false);
-  const [gasless, setGasless] = useState<ScannedAccount[] | null>(null);
+  const [gasless, setGasless] = useState<ScannedAccount[] | Recovery | null>(null);
   const [balance, setBalance] = useState<number | null>(null);
 
   const result = scanState.status === "done" ? scanState.result : null;
   // Frozen token accounts can't be burned or closed by anyone but the issuer: not listed.
   const scanned = useMemo(() => (result?.accounts ?? []).filter((a) => !(a.kind === "token" && a.frozen)), [result]);
   const claims = useMemo(() => rewardRows(rewards), [rewards]);
+  const recoveries = useMemo(() => recoveryRows(result?.stranded), [result]);
+  const recovery = recoveries.find(row => selected.has(row.id))?.item;
   const chosen = useMemo(() => claims.filter((r) => selected.has(r.id)), [claims, selected]);
   const chosenItems = netRewards(chosen.flatMap((r) => r.items));
   const chosenAmounts = balanceAmounts(chosenItems);
@@ -195,7 +200,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   useEffect(() => {
     if (sample || !result) return;
     setSelected(defaultSelection(scanned, claims));
-    setFilter(claims.length ? "ready" : result.totals.closable > 0 ? "empty" : "all");
+    setFilter(result.stranded?.items.length ? "all" : claims.length ? "ready" : result.totals.closable > 0 ? "empty" : "all");
     setPage(0);
   }, [result, scanned, claims, sample]);
 
@@ -215,6 +220,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     setSponsor(null);
     setCheckingSponsor(false);
     if (sample || !publicKey || !result) return;
+    setCheckingSponsor(canSign);
     let live = true;
     connection
       .getBalance(publicKey, "confirmed")
@@ -223,7 +229,6 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
         setBalance(b);
         const address = process.env.NEXT_PUBLIC_SPONSOR_ADDRESS;
         if (!canSign || b >= LOW_BALANCE || !address) return;
-        setCheckingSponsor(true);
         const res = await fetch("/api/gasless", { cache: "no-store", signal: AbortSignal.timeout(5000) }).catch(() => null);
         const data = res?.ok ? await res.json().catch(() => null) : null;
         if (live && data?.sponsor === address) setSponsor(parseAddress(address));
@@ -238,13 +243,14 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const filtered = useMemo(() => {
     const rows: TableRow[] = accounts.filter((a) => matches(a, filter));
     if (filter === "all" || filter === "ready" || filter === "rewards") rows.push(...claims);
+    if (filter === "all" || filter === "stranded") rows.push(...recoveries);
     return sortRows(rows, sort, prices);
-  }, [accounts, claims, filter, sort, prices]);
+  }, [accounts, claims, recoveries, filter, sort, prices]);
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   useEffect(() => setPage((current) => Math.min(current, pageCount - 1)), [pageCount]);
   const pageRows = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const counts = useMemo(() => {
-    const c: Record<Filter, number> = { all: accounts.length + claims.length, rewards: claims.length, ready: claims.length, empty: 0, burn: 0, dust: 0, protected: 0, nfts: 0, cnfts: 0 };
+    const c: Record<Filter, number> = { all: accounts.length + claims.length + recoveries.length, stranded: recoveries.length, rewards: claims.length, ready: claims.length, empty: 0, burn: 0, dust: 0, protected: 0, nfts: 0, cnfts: 0 };
     for (const a of accounts) {
       if (a.kind === "token" && a.closable && (a.burn || eligible(a))) c.burn++;
       if (a.kind === "nft") c.nfts++;
@@ -255,7 +261,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     }
     c.ready += c.empty;
     return c;
-  }, [accounts, claims]);
+  }, [accounts, claims, recoveries]);
 
   const selectedAccounts = useMemo(() => accounts.filter((a) => a.closable && selected.has(a.address)), [accounts, selected]);
   const { swaps, closes, skipped } = useMemo(() => splitCleanup(selectedAccounts), [selectedAccounts]);
@@ -277,13 +283,16 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const eligibleEmpty = offerGasless ? accounts.filter(sponsorable).sort((a, b) => b.lamports - a.lamports).slice(0, MAX_SPONSORED) : [];
   // Keep the standalone Refundable rent amount in sync with its actual batch.
   const rent = rentResult(offerGasless ? eligibleEmpty : accounts.filter(a => !a.pump?.cashbackLamports));
-  const gaslessReady = offerGasless && !chosen.length && !swaps.length && !skipped.length && sponsorableSelection(selectedAccounts);
+  const gaslessReady = offerGasless && !chosen.length && !swaps.length && !skipped.length && (!!recovery || sponsorableSelection(selectedAccounts));
   const hasUsdcDust = offerGasless && accounts.some(a => a.burn && sponsorableSelection([a]));
-  const estimatedSol = gaslessReady ? gaslessQuote(selection.reclaimableLamports).net : demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
-  const hasActions = hasTableActions(accounts, claims);
-  const hasSelection = selection.closable + chosen.length > 0;
+  const estimatedSol = gaslessReady ? gaslessQuote(recovery?.excess ?? selection.reclaimableLamports).net
+    : recovery ? Math.max(0, Number(recoveryQuote(recovery.excess).net) - LAMPORTS_PER_SIGNATURE)
+    : demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
+  const hasActions = recoveries.length > 0 || hasTableActions(accounts, claims);
+  const hasSelection = !!recovery || selection.closable + chosen.length > 0;
   const slideLabel = !hasSelection ? "Select accounts to claim"
     : gaslessReady ? "Slide to review gasless cleanup"
+    : recovery ? "Slide to review recovery"
     : demo ? `Slide to claim ${formatSol(estimatedSol)} SOL`
     : selection.burns || chosen.length || (swapCount && closes.length) ? "Slide to review selection"
     : swapCount ? `Slide to review ${plural(swapCount, "swap")}`
@@ -291,29 +300,27 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const rewardsOnly = !demo && chosen.length > 0 && selection.closable === 0;
   const separateAmounts = rewardsOnly ? chosenAmounts : tokenRewards;
   const chosenValue = rewardUsd(chosenItems, prices);
-  const insufficientSol = balance !== null && hasSelection && balance < LOW_BALANCE && !gaslessReady;
+  const recoveryBlocked = canSign && (balance === null || (balance < LOW_BALANCE && !offerGasless));
+  const insufficientSol = recovery ? recoveryBlocked : hasSelection && canSign &&
+    (checkingSponsor || (balance !== null && balance < LOW_BALANCE && !gaslessReady));
   const gaslessHint = checkingSponsor ? "Checking gasless availability…"
+    : balance === null ? "Couldn’t check your SOL balance. Rescan to try again."
     : !sponsor ? "Gasless cleanup unavailable. Rescan or add SOL for network fees."
     : !offerGasless ? "Gasless cleanup requires a wallet that supports signing before submission."
     : selectedAccounts.length > MAX_SPONSORED ? `Select up to ${MAX_SPONSORED} accounts for gasless cleanup.`
-    : "For gasless cleanup, select only eligible empty accounts or less than 0.01 USDC in total. Other actions require SOL.";
+    : "For gasless cleanup, select one stranded SOL source, eligible empty accounts or less than 0.01 USDC in total. Other actions require SOL.";
 
   const toggle = useCallback((address: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(address)) next.delete(address);
-      else next.add(address);
-      return next;
-    });
+    setSelected(prev => toggleSelection(prev, address));
   }, []);
 
   const togglePage = useCallback(
     (select: boolean) => {
       setSelected((prev) => {
-        const next = new Set(prev);
+        const next = new Set([...prev].filter(id => !id.startsWith("stranded:")));
         // Protected rows are never bulk-selected; they must be ticked one by one.
         for (const r of pageRows) {
-          if (r.kind === "reward" || (r.closable && (r.status !== "protected" || !select)))
+          if (bulkEligible(r) || (!select && r.kind !== "stranded"))
             select ? next.add(rowKey(r)) : next.delete(rowKey(r));
         }
         return next;
@@ -325,8 +332,15 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const onSort = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "token" ? "asc" : "desc" }));
 
   const busy = !!gasless || !!demo?.busy || !!review || (close.state.status !== "idle" && close.state.status !== "done" && close.state.status !== "error");
+  function reviewRecovery(item: Recovery) {
+    if (recoveryBlocked || !canSign || busy || result?.owner !== owner) return;
+    if (offerGasless) return setGasless(item);
+    setReview({ jobs: [{ label: "Recover stranded SOL", build: () => buildRecovery(connection, publicKey, item) }] });
+  }
+
   function reviewSelected() {
     if (!result || busy || !hasSelection || insufficientSol || overLimit) return;
+    if (recovery) return demo ? demo.onRecovery(recovery) : reviewRecovery(recovery);
     if (demo) return demo.onSlide(closes, swaps, chosen);
     if (!canSign) return;
     if (gaslessReady) return setGasless(selectedAccounts);
@@ -355,8 +369,6 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     close.reset();
     void scan();
   };
-
-  const owner = publicKey.toBase58();
 
   // --- Result screen replaces the table after execution -------------------
   if (receipts) {
@@ -436,7 +448,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
               <StatCard
                 hero
                 icon={Wallet}
-                label={rewardsOnly ? "Net rewards" : swapCount || chosen.length ? "Estimated SOL return" : "You'll receive"}
+                label={rewardsOnly ? "Net rewards" : swapCount || chosen.length || (recovery && !gaslessReady) ? "Estimated SOL return" : "You'll receive"}
                 foot={demo && chosen.length && !selection.closable ? "Simulated rewards" : rewardsOnly ? (chosenValue !== null ? `≈ ${formatUsd(chosenValue)} before network fees` : "Before network fees and account deposits") :
                   <>
                     {result.solPriceUsd ? `≈ ${formatUsd((estimatedSol / 1e9) * result.solPriceUsd)}` : ""}
@@ -454,17 +466,17 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             </div>
             <StatCard
               icon={ListChecks}
-              label={chosen.length ? "Selected to claim" : "Selected to close"}
+              label={recovery ? "Selected to recover" : chosen.length ? "Selected to claim" : "Selected to close"}
               foot={
                 <>
-                  {chosen.length && !selection.closable ? "Reward claims" : `${chosen.length ? plural(chosen.length, "claim") + " · " + plural(selection.closable, "account") + " · " : ""}${formatSol(selection.reclaimableLamports)} SOL rent`}
+                  {recovery ? "Stranded SOL · Account stays open" : chosen.length && !selection.closable ? "Reward claims" : `${chosen.length ? plural(chosen.length, "claim") + " · " + plural(selection.closable, "account") + " · " : ""}${formatSol(selection.reclaimableLamports)} SOL rent`}
                   {swapCount > 0 ? ` · ${plural(swapCount, "swap")}` : ""}
                   {selection.burns > 0 ? ` · ${plural(selection.burns, "burn")}` : ""}
                 </>
               }
             >
               <p className="font-mono text-32 leading-none text-hi">
-                <AnimatedNumber value={selection.closable + chosen.length} format={(n) => Math.round(n).toLocaleString("en-US")} />
+                <AnimatedNumber value={recovery ? 1 : selection.closable + chosen.length} format={(n) => Math.round(n).toLocaleString("en-US")} />
               </p>
             </StatCard>
             <StatCard
@@ -482,12 +494,12 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             </StatCard>
           </section>
 
-          {(eligibleEmpty.length > 0 || hasUsdcDust) && (
+          {(eligibleEmpty.length > 0 || hasUsdcDust || (offerGasless && recoveries.length > 0)) && (
             <section aria-label="Gasless cleanup" className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent/30 bg-raised p-5">
               <div className="min-w-0 flex-1 basis-64">
                 <h2 className="text-16 font-medium text-hi">Gasless cleanup</h2>
                 <p className="mt-1 text-14 text-mid">SolCleanup pays the network fee for up to {MAX_SPONSORED} eligible accounts.
-                  The service fee comes out of recovered rent. {hasUsdcDust && "You can also select USDC below 0.01 in total. You must confirm the permanent burn before closing."}</p>
+                  The service fee comes out of recovered SOL. {recoveries.length > 0 && "You can recover stranded SOL separately and keep your tokens."} {hasUsdcDust && "You can also select USDC below 0.01 in total. You must confirm the permanent burn before closing."}</p>
               </div>
               {!gaslessReady && eligibleEmpty.length > 0 && <Button disabled={busy} onClick={() => {
                 setSelected(new Set(eligibleEmpty.map(a => a.address)));
@@ -555,11 +567,8 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
           {result.stranded && (
             <RecoveryPanel key={result.scannedAt} data={result.stranded} initial={initialSource} demo={demo?.onRecovery}
               open={panel === "stranded"} toggle={() => setPanel(panel === "stranded" ? null : "stranded")}
-              busy={busy}
-              review={(item) => {
-                if (!canSign || busy || result.owner !== owner) return;
-                setReview({ jobs: [{ label: "Recover stranded SOL", build: () => buildRecovery(connection, publicKey, item) }] });
-              }} />
+              busy={busy} sponsored={offerGasless} blocked={recoveryBlocked ? gaslessHint : undefined}
+              review={reviewRecovery} />
           )}
 
           {!demo && result.owner === owner && <ExtraAssets key={owner + result.scannedAt} owner={owner}
@@ -591,7 +600,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
               {/* Toolbar */}
               <div className="mt-8 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div role="group" aria-label="Filter accounts" className="flex flex-wrap gap-2">
-                  {FILTERS.filter((f) => claims.length || (f.key !== "ready" && f.key !== "rewards")).map((f) => (
+                  {FILTERS.filter((f) => f.key === "stranded" ? counts.stranded > 0 : claims.length || (f.key !== "ready" && f.key !== "rewards")).map((f) => (
                     <button
                       key={f.key}
                       type="button"
@@ -617,6 +626,9 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                 </div>
               </div>
 
+              {pageRows.some(r => r.kind === "stranded") && (
+                <p className="mt-3 text-14 text-mid">Choose one Stranded SOL row to keep your tokens. This clears other selections because closing the same account already returns the excess.</p>
+              )}
               {!demo && accounts.some((a, i) => a !== scanned[i]) && (
                 <p className="mt-3 text-14 text-mid">Accounts needed to receive selected rewards will stay open. Their rent is excluded.</p>
               )}
@@ -681,14 +693,14 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                 {swapCount > 0 && swapEstimate === null && !demo && <p className="text-12 text-warn">Swap proceeds will appear at review.</p>}
                 {separateAmounts.length > 0 && <p className="truncate font-mono text-14 text-accent-ink" title={separateAmounts.join(" + ")}>{separateAmounts.join(" + ")}</p>}
                 {!rewardsOnly && <p className="flex items-baseline gap-2">
-                  <span className="text-14 text-mid">{swapCount || chosen.length ? "Estimated return" : "You get"}</span>
+                  <span className="text-14 text-mid">{swapCount || chosen.length || (recovery && !gaslessReady) ? "Estimated return" : "You get"}</span>
                   <span className="font-mono text-20 text-accent-ink tnum">
-                    <AnimatedNumber value={estimatedSol} format={fmtSol} />
+                    <AnimatedNumber value={estimatedSol} format={recovery ? fmtRecovery : fmtSol} />
                   </span>
                   <span className="text-14 text-accent-dim">SOL</span>
                 </p>}
-                <p className="mt-0.5 truncate text-12 text-meta tnum">
-                  {rewardsOnly ? plural(chosen.length, "claim") : `${chosen.length ? plural(chosen.length, "claim") + " · " : ""}${plural(selection.closable, "account")}`}
+                <p className="mt-0.5 text-12 text-meta tnum">
+                  {recovery ? "Stranded SOL · No burn" : rewardsOnly ? plural(chosen.length, "claim") : `${chosen.length ? plural(chosen.length, "claim") + " · " : ""}${plural(selection.closable, "account")}`}
                   {swapCount > 0 && <span className="text-accent-ink"> · {plural(swapCount, "swap")} to review</span>}
                   {selection.burns > 0 && <span className="text-warn"> · burns {selection.burns} {selection.burns === 1 ? "token" : "tokens"}</span>}
                   {gaslessReady && <span className="text-accent-ink"> · network fee covered</span>}
@@ -706,7 +718,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                 className="w-full sm:w-[340px]"
                 label={slideLabel}
                 disabled={(!demo && !canSign) || !hasSelection || busy || insufficientSol || overLimit}
-                resetKey={`${gaslessReady}-${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
+                resetKey={`${recovery?.address ?? ""}-${gaslessReady}-${chosen.length}-${close.state.status}-${selection.closable}-${swapCount}-${!!review || !!demo?.busy}`}
                 onConfirm={reviewSelected}
               />
             </div>

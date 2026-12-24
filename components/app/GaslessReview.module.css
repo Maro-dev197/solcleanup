@@ -1,0 +1,33 @@
+.consent:has(input:checked) {
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  border-color: currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .details > :is(p, ul, dl, label) {
+    animation: reveal 320ms cubic-bezier(.2,.8,.2,1) backwards;
+  }
+  .details ul { animation-delay: 45ms; }
+  .details dl { animation-delay: 90ms; }
+  .details .consent {
+    animation-delay: 135ms;
+    transition: background-color 180ms, border-color 180ms;
+  }
+  .consent input:checked { animation: check 310ms ease-out; }
+  .flame {
+    transform-origin: 50% 90%;
+    animation: flicker 490ms ease-in-out 2 alternate;
+  }
+}
+
+@keyframes reveal {
+  from { opacity: 0; transform: translateY(6px); }
+}
+@keyframes check {
+  35% { transform: scale(1.22); }
+  70% { transform: scale(.94); }
+}
+@keyframes flicker {
+  from { transform: rotate(-8deg) scale(.94); }
+  to { transform: rotate(6deg) scaleY(1.15); }
+}

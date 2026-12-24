@@ -6,7 +6,7 @@ import { type Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, Sy
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../lib/config";
 import { MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
 import { USDC } from "../lib/discover/balances";
-import { defaultSelection } from "../lib/discover/selection";
+import { defaultSelection, bulkEligible, recoveryRows, toggleSelection } from "../lib/discover/selection";
 import { feeFor, type ScannedAccount } from "../lib/scan";
 import { gaslessQuote } from "../lib/cleanup";
 import { parseSponsorKey, submitGasless } from "../lib/server/gasless";
@@ -55,7 +55,7 @@ function fixture(count = 1) {
       value: [state.wallet, state.payer, system(4_000_000), ...sources, ...(state.share ? [system(1_000_000)] : [])] }),
     getMinimumBalanceForRentExemption: async () => 890880,
     getFeeForMessage: async () => ({ value: state.cost }),
-    getLatestBlockhash: async () => ({ blockhash: key().toBase58() }),
+    getLatestBlockhashAndContext: async () => ({ context: { slot: 2 }, value: { blockhash: key().toBase58() } }),
     simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 15000, accounts: [
       system(net + state.mismatch), system(state.payer.lamports - state.cost), system(4_000_000 + fee - state.share),
       ...sources.map(() => null), ...(state.share ? [system(1_000_000 + state.share)] : []),
@@ -82,6 +82,100 @@ function usdcFixture(raw = 100n) {
   const preview = () => prepareGasless(f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts, null, [row]);
   return { ...f, row, source, preview };
 }
+
+function recoveryFixture(mint = false) {
+  const f = usdcFixture();
+  const reserve = 754475, excess = 733965;
+  f.source.lamports = reserve + excess;
+  if (mint) {
+    const data = Buffer.alloc(82);
+    data.writeUInt32LE(1);
+    f.owner.publicKey.toBuffer().copy(data, 4);
+    data[45] = 1;
+    f.source.data = data;
+    f.source.owner = new PublicKey(TOKEN_2022_PROGRAM_ID);
+  }
+  const post = { lamports: reserve, owner: f.source.owner.toBase58(), data: [f.source.data.toString("base64"), "base64"] };
+  Object.assign(f.rpc, {
+    getAccountInfo: async () => null,
+    getMinimumBalanceForRentExemption: async (space: number) => space ? reserve : 329600,
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 10000, accounts: [
+      system(697267), system(4988200), system(4036698), post,
+    ] } }),
+  });
+  const recover = () => prepareGasless(f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts, null, undefined, excess);
+  const send = (tx: VersionedTransaction, expectedExcess = excess) => submitGasless(f.rpc, f.sponsor, {
+    accounts: f.accounts, expectedExcess, transaction: Buffer.from(tx.serialize()).toString("base64"),
+  }, async () => true);
+  return { ...f, post, recover, send, reserve, excess };
+}
+
+test("stranded SOL is a distinct, manual, exclusive choice even when a close includes it", () => {
+  const { row } = usdcFixture();
+  const [source] = recoveryRows({ partial: false, items: [{ kind: "Token account", address: row.address,
+    balance: 1488440, space: 165, excess: 733965, inRent: true }] });
+  assert.ok(source && !bulkEligible(source));
+  const recovery = toggleSelection(new Set([row.address, "claim:fees:0"]), source.id);
+  assert.deepEqual([...recovery], [source.id]);
+  assert.deepEqual([...toggleSelection(recovery, row.address)], [row.address]);
+  assert.equal(toggleSelection(recovery, source.id).size, 0);
+});
+
+test("zero SOL sponsored recovery keeps USDC or a controlled mint intact and signs only withdrawal and fee", async () => {
+  for (const mint of [false, true]) {
+    const f = recoveryFixture(mint);
+    const plan = await f.recover();
+    assert.equal(plan.net, 697267);
+    assert.equal(plan.fee, 36698);
+    assert.equal(plan.burnRaw, 0n);
+    assert.equal(plan.reserve, f.reserve);
+    const { compiledInstructions: ix, staticAccountKeys: keys } = plan.tx.message;
+    assert.equal(ix.length, 4);
+    assert.deepEqual([...ix[2]!.data], [38]);
+    assert.deepEqual(ix[2]!.accountKeyIndexes.map(i => keys[i]!.toBase58()),
+      [f.row.address, f.owner.publicKey.toBase58(), f.owner.publicKey.toBase58()]);
+    plan.tx.sign([f.owner]);
+    await f.send(plan.tx);
+    assert.equal(f.state.sent.length, 1);
+  }
+});
+
+test("sponsored recovery rejects changed authority, balances, instructions, wrapped SOL and mixed actions", async () => {
+  for (const change of ["authority", "data", "floor", "amount", "native", "mixed", "close", "mode", "quote"]) {
+    const f = recoveryFixture();
+    const { tx } = await f.recover();
+    if (change === "authority") key().toBuffer().copy(f.source.data, 32);
+    if (change === "data") f.post.data[0] = "";
+    if (change === "floor") f.post.lamports--;
+    if (change === "amount") f.source.lamports--;
+    if (change === "native") new PublicKey(WSOL_MINT).toBuffer().copy(f.source.data);
+    if (change === "mixed") f.accounts.push(key().toBase58());
+    if (change === "close") tx.message.compiledInstructions[2]!.data[0] = 9;
+    tx.sign([f.owner]);
+    await assert.rejects(change === "mode" ? f.submit(tx) : f.send(tx, f.excess + Number(change === "quote")));
+    assert.equal(f.state.sent.length, 0);
+  }
+  const f = recoveryFixture();
+  f.source.lamports = f.reserve + 10000;
+  await assert.rejects(prepareGasless(f.rpc, f.sponsor.publicKey, f.owner.publicKey, f.accounts, null, undefined, 10000),
+    /minimum wallet balance/);
+});
+
+test("lagging simulation retries the same approved transaction and broadcasts only once", async () => {
+  const f = usdcFixture();
+  const { tx } = await f.preview();
+  tx.sign([f.owner]);
+  let calls = 0;
+  const simulate = f.rpc.simulateTransaction.bind(f.rpc);
+  Object.assign(f.rpc, { simulateTransaction: async (actual: VersionedTransaction) => {
+    assert.deepEqual(actual.serialize(), tx.serialize());
+    if (!calls++) throw Object.assign(new Error("Behind"), { code: -32016 });
+    return simulate(actual);
+  } });
+  await f.submit(tx);
+  assert.equal(calls, 2);
+  assert.equal(f.state.sent.length, 1);
+});
 
 test("zero SOL and 0.0001 USDC require a manual selection and an exact checked burn before closing", async () => {
   const f = usdcFixture();
@@ -265,6 +359,11 @@ test("portfolio, receipts and admin attribute sponsored rent to the owner", () =
   assert.equal(readClaim(f.sponsor.publicKey.toBase58(), "sig", tx), null);
   assert.equal(toRow("sig", 1, tx).wallet, owner);
   assert.equal(toRow("sig", 1, tx).net_lamports, f.net);
+  tx.transaction.message.instructions[0] = { programId: new PublicKey(TOKEN_PROGRAM_ID), program: "spl-token",
+    parsed: { type: "withdrawExcessLamports", info: { authority: owner, destination: owner } } };
+  assert.equal(confirmedChange(tx, owner, "sig"), f.net);
+  assert.equal(readClaim(owner, "sig", tx)?.receivedLamports, f.net);
+  assert.equal(toRow("sig", 1, tx).wallet, owner);
 });
 
 test("sponsorship off by default, cross-origin requests refused and missing shared budget prevents broadcast", async () => {

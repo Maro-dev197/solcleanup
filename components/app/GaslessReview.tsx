@@ -3,6 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey, VersionedTransaction, type Connection } from "@solana/web3.js";
+import { Flame, LoaderCircle, ShieldCheck } from "lucide-react";
+import { ReturnAmount } from "@/components/scan/RecoveryPreview";
+import type { Recovery } from "@/lib/discover/stranded";
+import styles from "./GaslessReview.module.css";
 import { Button } from "@/components/ui/Button";
 import { ReviewScreen, ServiceFeeNotice } from "./ReviewScreen";
 import { GASLESS_FEE_PERCENT_LABEL } from "@/lib/config";
@@ -17,30 +21,37 @@ import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib
 import type { ScannedAccount } from "@/lib/scan";
 import { claimMethods } from "@/lib/walletBatch";
 
-async function preview(connection: Connection, sponsor: PublicKey, owner: PublicKey, selection: ScannedAccount[]) {
+type GaslessSelection = ScannedAccount[] | Recovery;
+
+async function preview(connection: Connection, sponsor: PublicKey, owner: PublicKey, selection: GaslessSelection) {
   const code = storedReferralCode();
   const referral = code ? await resolveReferrer(code) : null;
-  const plan = await prepareGasless(connection, sponsor, owner, selection.map(a => a.address), referral, selection);
+  const plan = Array.isArray(selection)
+    ? await prepareGasless(connection, sponsor, owner, selection.map(a => a.address), referral, selection)
+    : await prepareGasless(connection, sponsor, owner, [selection.address], referral, undefined, selection.excess);
   return { ...plan, code: referral ? code : null };
 }
 
 async function waitForConfirmation(connection: Connection, signature: string) {
   for (let i = 0; i < 30; i++) {
-    const status = (await connection.getSignatureStatuses([signature])).value[0];
+    // A transient status lookup failure does not mean the submitted claim failed.
+    const result = await connection.getSignatureStatuses([signature]).catch(() => null);
+    const status = result?.value[0];
     if (status?.err) throw new GaslessError("The cleanup failed on Solana. Rescan to check your accounts.");
     if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") return;
-    await new Promise(resolve => setTimeout(resolve, 1500));
+    if (i < 29) await new Promise(resolve => setTimeout(resolve, 1500));
   }
   throw new GaslessError("Confirmation is pending. Check the transaction before trying again.");
 }
 
 export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }: {
-  owner: PublicKey; sponsor: PublicKey; selection: ScannedAccount[];
+  owner: PublicKey; sponsor: PublicKey; selection: GaslessSelection;
   onClose: (rescan: boolean) => void; onComplete: (receipt: ClaimReceipt) => void;
 }) {
   const { connection } = useConnection();
   const wallet = useWallet();
   const { signTransaction, signAllTransactions } = claimMethods(wallet.wallet?.adapter, wallet);
+  const recovery = Array.isArray(selection) ? null : selection;
   const [plan, setPlan] = useState<Awaited<ReturnType<typeof preview>>>();
   const [error, setError] = useState("");
   const [phase, setPhase] = useState("");
@@ -51,11 +62,13 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
   useEffect(() => {
     let current = true;
     active.current = true;
+    if (locked.current) return () => { active.current = false; };
+    setError("");
     setPlan(undefined);
     setAcceptedBurn(false);
     void preview(connection, sponsor, owner, selection)
       .then(p => { if (current) setPlan(p); })
-      .catch(e => { if (current) setError(e instanceof GaslessError ? e.message : "Couldn’t verify these accounts. Rescan and try again."); });
+      .catch(e => { if (current) setError(e instanceof GaslessError ? e.message : "Couldn’t complete the network check. Nothing was sent. Rescan and try again."); });
     return () => { current = false; active.current = false; };
   }, [connection, sponsor, owner, selection]);
 
@@ -78,7 +91,7 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
       sent = true;
       const res = await fetch("/api/gasless", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(22_000),
-        body: JSON.stringify({ accounts: selection.map(a => a.address), code: plan.code,
+        body: JSON.stringify({ accounts: plan.rows.map(a => a.address), expectedExcess: recovery?.excess, code: plan.code,
           transaction: Buffer.from(wire).toString("base64") }),
       });
       const data = await res.json();
@@ -89,8 +102,8 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
       await waitForConfirmation(connection, data.signature);
       rememberActivity(owner.toBase58(), data.signature);
       if (plan.code && plan.referralFee) reportReferredClaims([data.signature], plan.code);
-      if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: "Gasless cleanup",
-        accounts: selection.length, netLamports: plan.net, estimated: true, tokenPayout: false });
+      if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: recovery ? "Stranded SOL recovered" : "Gasless cleanup",
+        accounts: recovery ? 0 : plan.rows.length, netLamports: plan.net, estimated: true, tokenPayout: false });
     } catch (e) {
       setPhase("");
       setError(e instanceof GaslessError ? e.message : sent ? "Check your wallet history before retrying. Confirmation is unavailable." :
@@ -99,8 +112,8 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
   }
 
   const burning = !!plan?.burnRaw;
-  return <ReviewScreen open title={burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
-    description={shortAddress(owner.toBase58()) + " · " + plural(selection.length, "account")}
+  return <ReviewScreen open title={recovery ? "Gasless recovery · Stranded SOL" : burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
+    description={shortAddress(owner.toBase58()) + " · " + plural(Array.isArray(selection) ? selection.length : 1, "account")}
     dismissible={!phase} onClose={() => onClose(!!error)}
     actions={!phase && <>
       <Button variant="ghost" onClick={() => onClose(!!error)}>{error ? "Rescan" : "Cancel"}</Button>
@@ -108,31 +121,39 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
         onClick={approve}>{burning ? "Review burn in wallet" : "Confirm in wallet"}</Button>}
     </>}>
     {error ? <p role="alert" className="text-14 text-warn">{error}</p> :
-      phase || !plan ? <p role="status" className="text-14 text-mid">{phase || "Checking accounts and simulating cleanup…"}</p> :
-      <div className="space-y-4 text-14">
-        <p className="text-mid">{burning
+      phase || !plan ? <p role="status" className="flex items-center gap-3 text-14 text-mid">
+        <LoaderCircle size={20} aria-hidden className="shrink-0 text-accent-ink motion-safe:animate-spin" />
+        {phase || "Checking accounts and simulating cleanup…"}
+      </p> :
+      <div className={`${styles.details} space-y-4 text-14`}>
+        <p className="text-mid">{recovery
+          ? "Recover the SOL above the rent minimum. Your tokens stay in the account."
+          : burning
           ? "The selected USDC will be permanently destroyed before closing the accounts. You receive SOL from the account deposits only."
           : "Only empty accounts will close. No tokens will be burned or swapped."} SolCleanup pays the network fee.</p>
         <ul className="divide-y divide-line">{plan.rows.map((a, i) =>
           <li key={a.address} className="flex flex-wrap justify-between gap-2 py-2">
-            <span className="break-words">{a.amount > 0n ? <strong className="text-warn">Burn {units(a.amount, 6)} USDC</strong> :
-              selection[i]?.symbol || shortAddress(a.mint)} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
-            <span className="font-mono text-12">{sol(a.lamports)}</span>
+            <span className="break-words">{a.amount > 0n ? <strong className="text-warn">
+              <Flame size={16} aria-hidden className={`${styles.flame} mr-1 inline-block align-text-bottom`} />
+              Burn {units(a.amount, 6)} USDC</strong> :
+              Array.isArray(selection) ? selection[i]?.symbol || shortAddress(a.mint) : selection.kind} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
+            {!recovery && <span className="font-mono text-12">{sol(a.lamports)}</span>}
           </li>)}</ul>
         <dl className="grid grid-cols-[1fr_auto] gap-2 text-mid [&_dd]:text-right [&_dd]:font-mono">
-          <dt>Rent recovered</dt><dd>{sol(plan.gross)}</dd>
+          {plan.reserve !== undefined && <><dt>Rent left in account</dt><dd>{sol(plan.reserve)}</dd></>}
+          <dt>{recovery ? "Stranded SOL" : "Rent recovered"}</dt><dd>{sol(plan.gross)}</dd>
           <dt>Your network fee</dt><dd>0 SOL</dd>
         </dl>
-        <ServiceFeeNotice rows={[["Gasless cleanup · " + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
-        {burning && <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-warn/40 p-3 text-warn">
+        <ServiceFeeNotice rows={[[(recovery ? "Gasless recovery · " : "Gasless cleanup · ") + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
+        {burning && <label className={`${styles.consent} flex cursor-pointer items-start gap-3 rounded-xl border border-warn/40 p-3 text-warn`}>
           <input type="checkbox" className="mt-0.5 size-4 shrink-0" checked={acceptedBurn}
             onChange={e => setAcceptedBurn(e.target.checked)} />
           I agree to permanently burn {units(plan.burnRaw, 6)} USDC.
         </label>}
-        <div className="rounded-xl border border-line bg-overlay p-4">
-          <p className="text-12 text-mid">You receive</p>
-          <p className="font-mono text-20 text-accent-ink">+{sol(plan.net)}</p>
-        </div>
+        {recovery && <p className="flex gap-2 text-14 text-mid">
+          <ShieldCheck size={18} aria-hidden className="shrink-0 text-accent-ink" />No burn, swap or account closure.
+        </p>}
+        <ReturnAmount change={BigInt(plan.net)} label="You receive" />
       </div>}
     {signature && <a className="mt-3 block text-14 text-accent-ink" href={`https://solscan.io/tx/${signature}`} target="_blank" rel="noreferrer">View transaction ↗</a>}
   </ReviewScreen>;

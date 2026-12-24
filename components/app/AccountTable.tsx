@@ -4,8 +4,9 @@
  * Account actions and protocol claims share selection and pagination.
  */
 import { motion, useReducedMotion } from "framer-motion";
-import { ArrowDown, ArrowUp, ExternalLink, Gem, Snowflake } from "lucide-react";
-import { rowKey, rewardUsd, type TableRow, type RewardRow } from "@/lib/discover/selection";
+import { ArrowDown, ArrowUp, Coins, ExternalLink, Gem, Snowflake } from "lucide-react";
+import { sol } from "@/lib/discover/transaction";
+import { bulkEligible, rowKey, rewardUsd, type TableRow, type RewardRow } from "@/lib/discover/selection";
 import { sourceInfo } from "@/components/scan/Rewards";
 
 import { formatAmount, formatSol, formatBalanceUsd, formatUsd, shortAddress } from "@/lib/format";
@@ -71,7 +72,7 @@ function SortHeader({
 
 export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, sort, onSort, animationKey, disabled }: Props) {
   const reduce = useReducedMotion();
-  const selectableOnPage = rows.filter((r) => r.kind === "reward" || (r.closable && r.status !== "protected"));
+  const selectableOnPage = rows.filter(bulkEligible);
   const allOnPageSelected = selectableOnPage.length > 0 && selectableOnPage.every((r) => selected.has(rowKey(r)));
   const someOnPageSelected = selectableOnPage.some((r) => selected.has(rowKey(r)));
 
@@ -103,6 +104,38 @@ export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, s
           </thead>
           <tbody>
             {rows.map((a, i) => {
+              if (a.kind === "stranded") {
+                const { address, excess, kind } = a.item;
+                const checked = selected.has(a.id);
+                return <tr key={a.id} className={`border-b border-line last:border-b-0 ${checked ? "bg-accent/[0.07]" : "hover:bg-overlay/60"}`}>
+                  <td className="relative h-12 w-12 pl-4 pr-1">
+                    {checked && <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
+                    <input type="checkbox" className="size-4 cursor-pointer accent-[var(--text-hi)]" disabled={disabled}
+                      checked={checked} onChange={() => onToggle(a.id)}
+                      aria-label={`Recover ${sol(excess)} of stranded SOL from ${shortAddress(address)} and keep the account open`} />
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex items-center gap-3">
+                      <span className="grid size-6 shrink-0 place-items-center rounded-full bg-accent/10 text-accent-ink"><Coins size={16} aria-hidden /></span>
+                      <div>
+                        <div className="font-medium text-hi">Stranded SOL</div>
+                        <a href={solscanAccount(address)} target="_blank" rel="noopener noreferrer" title={address} className="text-12 text-meta hover:underline">
+                          <span className="hidden sm:inline">{kind} · </span>{shortAddress(address)} ↗
+                        </a>
+                        <div className="font-mono text-12 text-accent-ink md:hidden">{sol(excess)}</div>
+                        <div className="text-12 text-mid sm:hidden">Keep account open</div>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="hidden px-3 text-right font-mono text-accent-ink md:table-cell">{sol(excess)}</td>
+                  <td className="hidden px-3 text-right font-mono text-mid md:table-cell">{formatUsd(prices.has(WSOL_MINT) ? excess / 1e9 * prices.get(WSOL_MINT)! : null)}</td>
+                  <td className="px-3 text-right text-meta">—</td>
+                  <td className="hidden px-3 pr-4 text-12 sm:table-cell">
+                    <span className="font-medium text-accent-ink">Recover SOL</span>
+                    <p className="text-meta">Keep account open · No burn</p>
+                  </td>
+                </tr>;
+              }
               if (a.kind === "reward") return (
                 <RewardLine key={a.id} row={a} prices={prices} checked={selected.has(a.id)} disabled={disabled} onToggle={onToggle} />
               );

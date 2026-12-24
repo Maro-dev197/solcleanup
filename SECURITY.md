@@ -31,9 +31,11 @@ programs directly to their maintainers.
   imply that a token has no value.
 - **Gasless cleanup** uses a dedicated server key to pay network fees.
   The server verifies the owner's signature, reconstructs eligible
-  account closes from chain data and checks simulated balance changes before
-  reserving budget, co-signing and submitting. Only empty closes and
-  explicitly reviewed USDC burns below 0.01 USDC total are eligible.
+  closes and withdrawals from chain data and checks simulated balance changes before
+  reserving budget, co-signing and submitting. Eligible closes include empty accounts and
+  explicitly reviewed USDC burns below 0.01 USDC total.
+  A separate excess withdrawal requires a single directly controlled source,
+  unchanged account data and the exact rent minimum after simulation.
   The server checks the SPL program, mint and exact raw balance for each
   burn. See [sponsor setup](README.md#optional-gasless-cleanup).
 - **Server services** also read chain data, enforce rate limits, record

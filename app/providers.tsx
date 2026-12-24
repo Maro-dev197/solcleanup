@@ -19,6 +19,8 @@ import { RPC_IS_FALLBACK, resolveRpcUrl } from "@/lib/config";
 
 import "./wallet-adapter.css";
 
+const connectionConfig = { commitment: "confirmed" } as const;
+
 function SmoothScroll() {
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -57,7 +59,7 @@ export function Providers({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <ConnectionProvider endpoint={endpoint} config={{ commitment: "confirmed" }}>
+    <ConnectionProvider endpoint={endpoint} config={connectionConfig}>
       <WalletProvider wallets={wallets} autoConnect>
         <WalletModalProvider>
           <MotionConfig reducedMotion="user">

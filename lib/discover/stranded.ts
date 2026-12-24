@@ -4,7 +4,7 @@ import {
 } from "@solana/spl-token";
 import { type AccountInfo, type Connection, PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import { FEE_PERCENT_LABEL, FEE_WALLET } from "../config";
-import { recoveryQuote, rentFloor } from "../excess";
+import { recoveryQuote, rentFloor, type Stranded } from "../excess";
 import { type Action, requireCheck, ReviewError, sol } from "./transaction";
 
 export interface Inspection {
@@ -34,7 +34,13 @@ function multisig(key: PublicKey, info: AccountInfo<Buffer>) {
 export async function inspectAddress(connection: Connection, key: PublicKey): Promise<Inspection | null> {
   const info = await connection.getAccountInfo(key, "confirmed");
   if (!info || !(info.owner.equals(TOKEN_PROGRAM_ID) || info.owner.equals(TOKEN_2022_PROGRAM_ID))) return null;
+  return inspectSource(connection, key, info);
+}
+
+// Gasless review passes the account from the same snapshot as the fee payer.
+export async function inspectSource(connection: Connection, key: PublicKey, info: AccountInfo<Buffer>): Promise<Inspection> {
   const { owner: program, data, lamports: balance } = info;
+  requireCheck(program.equals(TOKEN_PROGRAM_ID) || program.equals(TOKEN_2022_PROGRAM_ID));
   requireCheck(!info.executable && Number.isSafeInteger(balance) && balance >= 0, "Cannot verify the SOL balance.");
   const address = key.toBase58();
   const type = program.equals(TOKEN_2022_PROGRAM_ID) && data.length > ACCOUNT_SIZE ? data[ACCOUNT_SIZE] : undefined;
@@ -74,20 +80,10 @@ export function directAuthority(item: Inspection) {
     item.authority !== null && item.address !== item.authority && PublicKey.isOnCurve(item.authority);
 }
 
-export async function buildRecovery(connection: Connection, owner: PublicKey, item: Inspection): Promise<Action> {
-  const source = new PublicKey(item.address);
-  const destination = owner.toBase58();
-  const recheck = async () => {
-    const live = await inspectAddress(connection, source);
-    requireCheck(live && directAuthority(live) && live.authority === destination && item.authority === destination,
-      "Only the current signing authority can recover this SOL.");
-    requireCheck(live.kind === item.kind && live.program === item.program && live.mint === item.mint &&
-      live.reserve === item.reserve && live.excess === item.excess && live.balance === item.balance);
-  };
-  await recheck();
+export function withdrawExcess(source: PublicKey, owner: PublicKey, programId: PublicKey) {
   // Both SPL token programs use opcode 38. There is no amount parameter.
-  const withdraw = new TransactionInstruction({
-    programId: new PublicKey(item.program),
+  return new TransactionInstruction({
+    programId,
     keys: [
       { pubkey: source, isSigner: false, isWritable: true },
       { pubkey: owner, isSigner: false, isWritable: true },
@@ -95,6 +91,28 @@ export async function buildRecovery(connection: Connection, owner: PublicKey, it
     ],
     data: Buffer.from([38]),
   });
+}
+
+export type Recovery = Inspection | Stranded["items"][number];
+
+export async function buildRecovery(connection: Connection, owner: PublicKey, item: Recovery): Promise<Action> {
+  const source = new PublicKey(item.address);
+  const destination = owner.toBase58();
+  const verify = async () => {
+    const live = await inspectAddress(connection, source);
+    requireCheck(live && directAuthority(live) && live.authority === destination,
+      "Only the current signing authority can recover this SOL.");
+    requireCheck(live.kind === item.kind && live.excess === item.excess && live.balance === item.balance);
+    if ("authority" in item) requireCheck(item.authority === destination && live.program === item.program &&
+      live.mint === item.mint && live.reserve === item.reserve);
+    return live;
+  };
+  const initial = await verify();
+  const recheck = async () => {
+    const live = await verify();
+    requireCheck(live.program === initial.program && live.mint === initial.mint);
+  };
+  const withdraw = withdrawExcess(source, owner, new PublicKey(initial.program));
   const { fee, net } = recoveryQuote(item.excess);
   const instructions = [withdraw];
   if (fee > 0n) {
@@ -105,7 +123,7 @@ export async function buildRecovery(connection: Connection, owner: PublicKey, it
     title: "Recover stranded SOL",
     feeDetails: fee > 0n ? [["Stranded SOL · " + FEE_PERCENT_LABEL, sol(fee)]] : [],
     details: [["Excess SOL", sol(item.excess)],
-      ["Rent left in account", sol(item.reserve)], [item.kind, item.address], ["Destination", destination],
+      ["Rent left in account", sol(initial.reserve)], [item.kind, item.address], ["Destination", destination],
       ["Fee wallet", FEE_WALLET]],
     instructions, minimumGain: net, requirePositiveNet: true, recheck,
   };

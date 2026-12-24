@@ -161,10 +161,10 @@ they succeed.
 ## Fee
 
 - **3.5% of protocol rewards** in the original asset. No fee on inactive stake withdrawals.
-- **3.5% of stranded SOL** withdrawn separately, and **3% of swap proceeds**.
+- **3.5% of stranded SOL** withdrawn with standard recovery, and **3% of swap proceeds**.
 - **3.5% of rent recovered through standard cleanup** (`FEE_BPS = 350` in
   [`lib/config.ts`](lib/config.ts)), rounded down to the lamport.
-- **5% of sponsored rent** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
+- **5% of sponsored rent or separately recovered excess SOL** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
 - No service fee on compressed-NFT burns, which return no rent.
 - Fee wallet:
   [`HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp`](https://solscan.io/account/HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp)
@@ -343,6 +343,8 @@ supabase/           database schema for referrals and rate limits
 ## Optional gasless cleanup
 
 A connected wallet below 10,000 lamports can review up to eight eligible SPL Token or Token-2022 accounts. The owner signs the closes and receives rent less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Proceeds must cover the minimum wallet balance.
+
+Stranded SOL can be recovered separately from one directly controlled token account or mint. The 5% gasless fee applies to the excess only. The account stays open and no tokens are burned. Selecting a recovery replaces other selections.
 
 Quick selection includes empty accounts only. Users can also select native Solana USDC accounts holding less than 0.01 USDC combined. The review requires explicit confirmation of the permanent burn. Each checked burn and close executes in the same transaction. Other token burns, swaps, rewards, wrapped SOL and accounts requiring harvest are excluded.
 

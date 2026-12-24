@@ -484,7 +484,8 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
               <p>
                 If your wallet has little or no SOL, look for <strong className="font-medium text-hi">Gasless cleanup</strong> in App.
                 When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible token accounts.
-                The gasless fee is <strong className="font-medium text-hi">{GASLESS_FEE_PERCENT_LABEL} of recovered rent</strong>.
+                For a separate stranded SOL recovery, select one source and keep the account open.
+                The gasless fee is <strong className="font-medium text-hi">{GASLESS_FEE_PERCENT_LABEL} of recovered SOL</strong>.
                 It replaces the standard {FEE_PERCENT_LABEL} fee.
               </p>
               <GaslessExample count={sponsoredCount} limit={maxSponsored} onChange={setSponsoredCount} />
@@ -558,7 +559,8 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
                 a mint, token account or SPL multisig address directly to check its balance and authority.
               </p>
               <p>
-                Open Stranded SOL in App as the token owner or mint authority. <Code>WithdrawExcessLamports</Code> returns the
+                Choose a Stranded SOL row in App as the token owner or mint authority. Selecting one source clears other selections.
+                Gasless recovery requires enough excess to cover sponsorship and leave your wallet above its minimum balance. <Code>WithdrawExcessLamports</Code> returns the
                 excess to your wallet and leaves the tokens untouched. Closing an empty account already returns the excess.
                 Wrapped SOL is excluded. Multisig and program-controlled sources are read-only.
               </p>
@@ -641,7 +643,7 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
               <p>
                 Sweep & Swap charges {SWAP_PERCENT_LABEL} once per swap. Jupiter includes it in the quote or SolCleanup deducts it
                 from the minimum SOL output. The rent fee applies only to the original account. For a separate stranded SOL
-                withdrawal, SolCleanup charges {FEE_PERCENT_LABEL} of the excess, rounded down to the nearest lamport.
+                withdrawal, SolCleanup charges {FEE_PERCENT_LABEL} of the excess with standard recovery or {GASLESS_FEE_PERCENT_LABEL} with gasless recovery.
                 Excess returned by closing an account carries no additional recovery fee.
               </p>
               <p>

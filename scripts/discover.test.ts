@@ -643,6 +643,11 @@ test("SPL and Token-2022 recover only to the token owner and recheck the live so
     const action = await buildRecovery(connection, owner, item);
     assert.equal(action.kind, "stranded");
     assert.equal(action.minimumGain, 96500n);
+    const scanned = { kind: "Token account" as const, address: item.address, balance: item.balance,
+      excess: item.excess, space: token.length, inRent: false };
+    const fromTable = await buildRecovery(connection, owner, scanned);
+    assert.deepEqual(fromTable.instructions, action.instructions);
+    await assert.rejects(buildRecovery(connection, owner, { ...scanned, excess: scanned.excess + 1 }));
     assert.equal(action.instructions.length, 2);
     const transfer = SystemInstruction.decodeTransfer(action.instructions[1]!);
     assert.equal(transfer.lamports, 3500n);

@@ -9,6 +9,7 @@ import { ConnectButton } from "@/components/ui/ConnectButton";
 import { solscanAccount, TOKEN_PROGRAM_ID } from "@/lib/config";
 import { directAuthority, inspectAddress, type Inspection } from "@/lib/discover/stranded";
 import { ReviewError, sol } from "@/lib/discover/transaction";
+import { gaslessQuote } from "@/lib/cleanup";
 import { excessTotals, recoveryQuote, type Stranded } from "@/lib/excess";
 import { parseAddress } from "@/lib/scan";
 import { plural, shortAddress } from "@/lib/format";
@@ -34,13 +35,15 @@ function Field({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function StrandedCard({ item, review, busy }: {
+type RecoveryStatus = { sponsored?: boolean; blocked?: string };
+
+export function StrandedCard({ item, review, busy, sponsored, blocked }: RecoveryStatus & {
   item: Inspection; review?: (item: Inspection) => void; busy?: boolean;
 }) {
   const wallet = useWallet().publicKey?.toBase58();
   const eligible = directAuthority(item);
-  const quote = eligible ? recoveryQuote(item.excess) : null;
   const matches = eligible && item.authority === wallet;
+  const quote = eligible ? (matches && sponsored ? gaslessQuote(item.excess) : recoveryQuote(item.excess)) : null;
   const badge = item.native ? "Wrapped SOL" : !item.excess ? "No excess" : item.multisig ? "Multisig required" :
     matches ? "Your authority" : "Authority required";
   return (
@@ -63,7 +66,7 @@ export function StrandedCard({ item, review, busy }: {
       <dl className="mt-4 divide-y divide-line border-y border-line">
         <Field label="SOL balance" value={sol(item.balance)} />
         <Field label="Rent-exempt minimum" value={sol(item.reserve)} />
-        {quote && <Field label="Return after service fee, before network costs" value={sol(quote.net)} />}
+        {quote && !blocked && <Field label={matches && sponsored ? "Gasless return after fees" : "Return after service fee, before network costs"} value={sol(quote.net)} />}
         {item.mint && <Field label="Mint" value={item.mint} />}
         {item.kind !== "Multisig" && <Field label={item.kind === "Mint" ? "Mint authority" : "Token owner"} value={item.authority ?? "Revoked"} />}
         {item.kind === "Mint" && <>
@@ -77,8 +80,9 @@ export function StrandedCard({ item, review, busy }: {
       </details>}
       <p className="mt-4 flex gap-2 text-14 text-mid"><ShieldCheck size={16} className="mt-1 shrink-0" aria-hidden />{guidance(item, wallet)}</p>
       {eligible && !review && !wallet && <ConnectButton variant="primary" goToApp={false} className="mt-4" label="Connect authority wallet" />}
+      {matches && blocked && <p role="status" className="mt-3 text-14 text-warn">{blocked}</p>}
       {matches && (review ?
-        <Button className="mt-4" variant="primary" disabled={busy} onClick={() => review(item)}>Review recovery</Button> :
+        <Button className="mt-4" variant="primary" disabled={busy || !!blocked} onClick={() => review(item)}>{sponsored ? "Review gasless recovery" : "Review recovery"}</Button> :
         <LinkButton className="mt-4" variant="primary" href={"/app?stranded=" + item.address}>Recover in App <ArrowUpRight size={16} aria-hidden /></LinkButton>)}
     </article>
   );
@@ -128,7 +132,7 @@ export function StrandedSummary({ data }: { data: Stranded }) {
   );
 }
 
-function Lookup({ address, review, busy }: { address: string; review: (item: Inspection) => void; busy: boolean }) {
+function Lookup({ address, review, busy, ...status }: RecoveryStatus & { address: string; review: (item: Inspection) => void; busy: boolean }) {
   const { connection } = useConnection();
   const [item, setItem] = useState<Inspection>();
   const detail = useRef<HTMLDivElement>(null);
@@ -155,12 +159,12 @@ function Lookup({ address, review, busy }: { address: string; review: (item: Ins
     return () => { cancelled = true; };
   }, [address, connection]);
   return <div ref={detail} aria-live="polite" className="mt-5 scroll-mt-24">
-    {item ? <StrandedCard item={item} review={review} busy={busy} /> :
+    {item ? <StrandedCard {...status} item={item} review={review} busy={busy} /> :
       <p className={error ? "text-14 text-warn" : "text-14 text-mid"}>{error || "Checking the balance and rent minimum…"}</p>}
   </div>;
 }
 
-export function RecoveryPanel({ data, initial, open, toggle, busy, review, demo }: {
+export function RecoveryPanel({ data, initial, open, toggle, busy, review, demo, ...status }: RecoveryStatus & {
   demo?: (item: Stranded["items"][number]) => void;
   data: Stranded; initial: string; open: boolean; toggle: () => void; busy: boolean; review: (item: Inspection) => void;
 }) {
@@ -201,7 +205,7 @@ export function RecoveryPanel({ data, initial, open, toggle, busy, review, demo 
               autoComplete="off" spellCheck={false} autoCapitalize="off" onChange={(e) => { setQuery(""); setValue(e.target.value); }} />
             <Button type="submit" disabled={!value.trim() || busy}><Search size={15} aria-hidden />Check</Button>
           </form>
-          {query && <Lookup key={attempt} address={query} review={review} busy={busy} />}
+          {query && <Lookup {...status} key={attempt} address={query} review={review} busy={busy} />}
           </>}
         </div>
         <div className="min-w-0">

@@ -2,6 +2,7 @@ import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import { WSOL_MINT } from "../config";
 import { PUMP_AMM_PROGRAM_ID, PUMP_PROGRAM_ID } from "../pump";
+import type { Stranded } from "../excess";
 import type { ScannedAccount } from "../scan";
 import type { Results, Source } from "./index";
 import type { Balance } from "./balances";
@@ -14,8 +15,25 @@ export type RewardRow = {
   items: Balance[];
 };
 
-export type TableRow = ScannedAccount | RewardRow;
-export const rowKey = (row: TableRow) => row.kind === "reward" ? row.id : row.address;
+export type RecoveryRow = { kind: "stranded"; id: string; item: Stranded["items"][number] };
+export type TableRow = ScannedAccount | RewardRow | RecoveryRow;
+export const rowKey = (row: TableRow) => "id" in row ? row.id : row.address;
+
+export function recoveryRows(data?: Stranded): RecoveryRow[] {
+  return data?.items.map(item => ({ kind: "stranded", id: "stranded:" + item.address, item })) ?? [];
+}
+
+// A recovery can be an alternative action on the exact account being closed.
+export function toggleSelection(selected: Set<string>, id: string) {
+  if (id.startsWith("stranded:")) return new Set<string>(selected.has(id) ? [] : [id]);
+  const next = new Set([...selected].filter(key => !key.startsWith("stranded:")));
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}
+
+export const bulkEligible = (row: TableRow) => row.kind === "reward" ||
+  (row.kind !== "stranded" && row.closable && row.status !== "protected");
 
 // Empty and Burn tab counts omit manual-only closes and NFT burns.
 export function hasTableActions(accounts: ScannedAccount[], claims: RewardRow[]) {

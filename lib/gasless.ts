@@ -11,6 +11,7 @@ import {
 } from "./config";
 import type { ScannedAccount } from "./scan";
 import { gaslessQuote, mustPreserve } from "./cleanup";
+import { directAuthority, inspectSource, withdrawExcess } from "./discover/stranded";
 import { USDC } from "./discover/balances";
 import { computeIssue, sizeIssue, V0_PACKET_BYTES } from "./walletBudget";
 import { walletDifference } from "./walletBatch";
@@ -70,13 +71,27 @@ export function verifyGaslessMessage(expected: Buffer, tx: VersionedTransaction)
     "Your wallet changed the cleanup or exceeded the sponsored network fee limit.");
 }
 
+// A load-balanced RPC can return a node behind the latest confirmed slot.
+// Retry reads once. Never replace a signed message or retry submission here.
+async function readConfirmed<T>(read: () => Promise<T>, stale?: (result: T) => boolean): Promise<T> {
+  try {
+    const value = await read();
+    if (!stale?.(value)) return value;
+  } catch (error) {
+    if (!(error instanceof Error) || !(("code" in error && error.code === -32016) ||
+      /minimum context slot|429|fetch failed|failed to fetch/i.test(error.message))) throw error;
+  }
+  await new Promise(resolve => setTimeout(resolve, 600));
+  return read();
+}
+
 type Referral = { wallet: string; shareBps: number };
 type Source = { address: string; programId: string; lamports: number; mint: string; amount: bigint };
 
 // Both sides construct the same allowlisted operation from their own RPC. The
 // server never takes balances, programs, fee recipients or percentages from JSON.
 export async function prepareGasless(connection: Connection, sponsor: PublicKey, owner: PublicKey,
-  addresses: string[], referral: Referral | null, review?: ScannedAccount[] | VersionedTransaction) {
+  addresses: string[], referral: Referral | null, review?: ScannedAccount[] | VersionedTransaction, expectedExcess?: number) {
   const signed = Array.isArray(review) ? undefined : review;
   const selection = Array.isArray(review) ? review : undefined;
   if (selection) check(selection.length === addresses.length && sponsorableSelection(selection));
@@ -97,9 +112,22 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     wallet.lamports < LOW_BALANCE), "Wallet balance changed. Rescan to continue.");
   check(payer && payer.owner.equals(SystemProgram.programId) && !payer.data.length &&
     payer.lamports >= minimum + MAX_SPONSOR_FEE && service, "Gasless cleanup is unavailable right now.");
+  // Excess withdrawals leave the source open. Never mix them with burns or closes.
+  const sourceInfo = states[3];
+  let recovery: Awaited<ReturnType<typeof inspectSource>> | undefined;
+  if (expectedExcess !== undefined) {
+    check(!selection && sources.length === 1 && sourceInfo && supported(sourceInfo.owner.toBase58()));
+    const item = await inspectSource(connection, sources[0]!, sourceInfo);
+    check(directAuthority(item) && item.authority === owner.toBase58() && item.excess === expectedExcess,
+      "The stranded SOL amount or authority changed. Rescan this account.");
+    recovery = item;
+  }
+  const reserve = recovery?.reserve;
   const rows: Source[] = sources.map((source, i) => {
     const info = states[i + 3];
     check(info && supported(info.owner.toBase58()) && !info.executable && info.lamports > 0);
+    if (recovery) return { address: recovery.address, programId: recovery.program,
+      lamports: recovery.excess, mint: recovery.mint ?? recovery.address, amount: 0n };
     const account = unpackAccount(source, info, info.owner);
     check(account.owner.equals(owner) && (!account.closeAuthority || account.closeAuthority.equals(owner)) &&
       account.isInitialized && !account.isFrozen && !account.isNative &&
@@ -124,7 +152,9 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
   check(Number.isSafeInteger(gross * 10_000));
   const { fee, net } = gaslessQuote(gross);
   const balance = wallet?.lamports ?? 0;
-  check(balance + net >= minimum, "Select more empty accounts to meet Solana’s minimum wallet balance.");
+  check(balance + net >= minimum, reserve !== undefined
+    ? "This recovery alone is below the minimum wallet balance. Add SOL or recover more rent first."
+    : "Select more empty accounts to meet Solana’s minimum wallet balance.");
   const share = ref && referral ? Math.floor(fee * clampShareBps(referral.shareBps) / 10_000) : 0;
   const referralFee = ref && (states.at(-1) || share >= minimum) ? share : 0;
   const instructions = [
@@ -132,6 +162,7 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: PRICE }),
     ...rows.flatMap((a, i) => {
       const source = sources[i]!;
+      if (reserve !== undefined) return [withdrawExcess(source, owner, new PublicKey(a.programId))];
       const close = createCloseAccountInstruction(source, owner, owner, [], new PublicKey(a.programId));
       if (!a.amount) return [close];
       return [createBurnCheckedInstruction(source, new PublicKey(USDC), owner, a.amount, USDC_DECIMALS), close];
@@ -139,27 +170,35 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     SystemProgram.transfer({ fromPubkey: owner, toPubkey: treasury, lamports: fee - referralFee }),
   ];
   if (ref && referralFee) instructions.push(SystemProgram.transfer({ fromPubkey: owner, toPubkey: ref, lamports: referralFee }));
-  const recentBlockhash = signed?.message.recentBlockhash ?? (await connection.getLatestBlockhash("confirmed")).blockhash;
+  const latest = signed ? null : await readConfirmed(() => connection.getLatestBlockhashAndContext({
+    commitment: "confirmed", minContextSlot: context.slot,
+  }));
+  const recentBlockhash = signed?.message.recentBlockhash ?? latest!.value.blockhash;
   const message = new TransactionMessage({ payerKey: sponsor, recentBlockhash, instructions }).compileToV0Message();
   const tx = signed ?? new VersionedTransaction(message);
   if (signed) verifyGaslessMessage(Buffer.from(message.serialize()), signed);
   else check(!sizeIssue(tx, rows.length), "Select fewer empty accounts to leave room for wallet checks.");
 
-  const [{ value: cost }, { value: sim }] = await Promise.all([
+  const simulate = () => Promise.all([
     connection.getFeeForMessage(tx.message, "confirmed"),
     connection.simulateTransaction(tx, {
-      commitment: "confirmed", minContextSlot: context.slot, sigVerify: false,
+      commitment: "confirmed", minContextSlot: latest?.context.slot ?? context.slot, sigVerify: false,
       accounts: { encoding: "base64", addresses: keys.map(k => k.toBase58()) },
     }),
   ]);
+  const [{ value: cost }, { value: sim }] = await readConfirmed(simulate,
+    ([fee, simulation]) => fee.value === null || simulation.value.err === "BlockhashNotFound");
+  check(sim.err !== "BlockhashNotFound", "The network could not verify this blockhash. Review again for a fresh one.");
   check(cost !== null && cost >= LOW_BALANCE && cost <= MAX_SPONSOR_FEE && cost <= fee - referralFee,
     "Network fee unavailable or too high. Try reviewing again.");
   const after = sim.accounts;
   check(!sim.err && after && after.length === keys.length && after[0]?.lamports === balance + net &&
     after[1]?.lamports === payer.lamports - cost && after[2]?.lamports === service.lamports + fee - referralFee &&
-    sources.every((_, i) => after[i + 3] === null || after[i + 3]?.lamports === 0) &&
+    (reserve === undefined ? sources.every((_, i) => after[i + 3] === null || after[i + 3]?.lamports === 0) :
+      after[3]?.lamports === reserve && after[3].owner === sourceInfo?.owner.toBase58() &&
+      after[3].data[1] === "base64" && after[3].data[0] === sourceInfo.data.toString("base64")) &&
     (!referralFee || after.at(-1)?.lamports === (states.at(-1)?.lamports ?? 0) + referralFee) &&
     (signed || !computeIssue(UNITS, sim.unitsConsumed, rows.length)),
     "Cleanup simulation did not match the expected return. Rescan and try again.");
-  return { tx, rows, gross, fee, net, cost, referralFee, burnRaw };
+  return { tx, rows, gross, fee, net, cost, referralFee, burnRaw, reserve };
 }
