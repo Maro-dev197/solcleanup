@@ -484,14 +484,14 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
               <p>
                 If your wallet has little or no SOL, look for <strong className="font-medium text-hi">Gasless cleanup</strong> in App.
                 When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible items.
-                For a separate stranded SOL recovery, select one source and keep the account open.
+                Choose “Select all ready” to combine eligible payouts in one transaction without burning tokens or NFTs.
                 The gasless fee is <strong className="font-medium text-hi">{GASLESS_FEE_PERCENT_LABEL} of recovered SOL</strong>.
                 It replaces the standard {FEE_PERCENT_LABEL} fee.
               </p>
               <GaslessExample count={sponsoredCount} limit={maxSponsored} onChange={setSponsoredCount} />
               <ol className="list-decimal space-y-2 pl-5 marker:text-accent-ink">
-                <li>Use the card’s selection button if it appears. It replaces your selection with eligible empty accounts only.</li>
-                <li>You can claim Pump.fun creator fees and cashback paid in SOL together with eligible empty token accounts.
+                <li>Check the selected rows. Recovering stranded SOL keeps the source open. Closing the same account already returns its excess.</li>
+                <li>You can combine Pump.fun SOL creator fees and cashback with eligible Pump.fun and PumpSwap rent, empty token accounts and stranded SOL.
                   The combined payout must leave your wallet at or above the Solana minimum. The service fee retained by SolCleanup
                   must cover at least three times the network cost. For smaller rewards, wait for more SOL or use a funded wallet.</li>
                 <li>To close an account holding a tiny USDC balance, select it manually. The combined balance must be below 0.01 USDC.
@@ -562,8 +562,8 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
                 a mint, token account or SPL multisig address directly to check its balance and authority.
               </p>
               <p>
-                Choose a Stranded SOL row in App as the token owner or mint authority. Selecting one source clears other selections.
-                Gasless recovery requires enough excess to cover sponsorship and leave your wallet above its minimum balance. <Code>WithdrawExcessLamports</Code> returns the
+                Choose a Stranded SOL row in App as the token owner or mint authority. Selecting a recovery replaces a close of that same account. Other selections stay checked.
+                The combined gasless payout must cover sponsorship and leave your wallet at or above its minimum balance. <Code>WithdrawExcessLamports</Code> returns the
                 excess to your wallet and leaves the tokens untouched. Closing an empty account already returns the excess.
                 Wrapped SOL is excluded. Multisig and program-controlled sources are read-only.
               </p>

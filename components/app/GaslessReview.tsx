@@ -15,24 +15,25 @@ import { units } from "@/lib/discover/balances";
 import type { ClaimReceipt } from "@/lib/discover/receipts";
 import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
-import { type RewardSelection, check, rewardShortfall, GaslessError, prepareGasless, verifyGaslessMessage, verifyPartial } from "@/lib/gasless";
+import { type SponsoredBatch, batchRequest, batchGross, check, rewardShortfall, GaslessError, prepareGasless, verifyGaslessMessage, verifyPartial } from "@/lib/gasless";
 import { rememberActivity } from "@/lib/portfolioSession";
 import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib/referral";
 import type { ScannedAccount } from "@/lib/scan";
 import { claimMethods } from "@/lib/walletBatch";
 
-export type GaslessSelection = ScannedAccount[] | Recovery | RewardSelection;
+export type GaslessSelection = ScannedAccount[] | Recovery | SponsoredBatch;
 
 async function preview(connection: Connection, sponsor: PublicKey, owner: PublicKey, selection: GaslessSelection) {
-  const code = !Array.isArray(selection) && selection.kind === "rewards" && !selection.closes.length ? null : storedReferralCode();
+  const code = !Array.isArray(selection) && selection.kind === "batch" && !selection.closes.length && !selection.recoveries.length ? null : storedReferralCode();
   const referral = code ? await resolveReferrer(code) : null;
+  const request = !Array.isArray(selection) && selection.kind === "batch" ? batchRequest(selection) : null;
   const plan = Array.isArray(selection)
     ? await prepareGasless(connection, sponsor, owner, selection.map(a => a.address), referral, selection)
-    : selection.kind === "rewards"
-    ? await prepareGasless(connection, sponsor, owner, [...selection.closes, ...selection.rewards].map(a => a.address),
-      referral, selection.closes, undefined, selection.rewards)
+    : selection.kind === "batch"
+    ? await prepareGasless(connection, sponsor, owner, request!.addresses,
+      referral, selection.closes, undefined, selection.rewards, request!.operations)
     : await prepareGasless(connection, sponsor, owner, [selection.address], referral, undefined, selection.excess);
-  return { ...plan, code: referral ? code : null };
+  return { ...plan, operations: request?.operations, code: referral ? code : null };
 }
 
 async function waitForConfirmation(connection: Connection, signature: string) {
@@ -55,9 +56,9 @@ type ReviewProps = {
 export function GaslessReview(props: ReviewProps) {
   const { selection, owner, onClose } = props;
   // Below the known floor there is no transaction to prepare or sign.
-  if (!Array.isArray(selection) && selection.kind === "rewards") {
-    const gross = [...selection.closes, ...selection.rewards].reduce((sum, row) => sum + row.lamports, 0);
-    const gap = rewardShortfall(gross);
+  if (!Array.isArray(selection) && selection.kind === "batch") {
+    const gross = batchGross(selection);
+    const gap = selection.rewards.length ? rewardShortfall(gross) : 0;
     if (gap > 0) return (
       <ReviewScreen open title="Below gasless minimum" description={shortAddress(owner.toBase58()) + " · Pump.fun"}
         onClose={() => onClose(false)}
@@ -82,9 +83,9 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
   const { connection } = useConnection();
   const wallet = useWallet();
   const { signTransaction, signAllTransactions } = claimMethods(wallet.wallet?.adapter, wallet);
-  const recovery = Array.isArray(selection) || selection.kind === "rewards" ? null : selection;
-  const rewards = !Array.isArray(selection) && selection.kind === "rewards" ? selection : null;
-  const closes = Array.isArray(selection) ? selection : rewards?.closes ?? [];
+  const recovery = Array.isArray(selection) || selection.kind === "batch" ? null : selection;
+  const batch = !Array.isArray(selection) && selection.kind === "batch" ? selection : null;
+  const closes = Array.isArray(selection) ? selection : batch?.closes ?? [];
   const [plan, setPlan] = useState<Awaited<ReturnType<typeof preview>>>();
   const [error, setError] = useState("");
   const [phase, setPhase] = useState("");
@@ -124,7 +125,7 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
       sent = true;
       const res = await fetch("/api/gasless", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(22_000),
-        body: JSON.stringify({ accounts: plan.rows.map(a => a.address), expectedExcess: recovery?.excess, code: plan.code,
+        body: JSON.stringify({ accounts: plan.rows.map(a => a.address), expectedExcess: recovery?.excess, operations: plan.operations, code: plan.code,
           transaction: Buffer.from(wire).toString("base64") }),
       });
       const data = await res.json();
@@ -135,7 +136,7 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
       await waitForConfirmation(connection, data.signature);
       rememberActivity(owner.toBase58(), data.signature);
       if (plan.code && plan.referralFee) reportReferredClaims([data.signature], plan.code);
-      if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: recovery ? "Stranded SOL recovered" : rewards ? "Pump.fun rewards" : "Gasless cleanup",
+      if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: recovery ? "Stranded SOL recovered" : batch ? "Gasless SOL claim" : "Gasless cleanup",
         accounts: closes.length, netLamports: plan.net, estimated: true, tokenPayout: false });
     } catch (e) {
       setPhase("");
@@ -145,10 +146,10 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
   }
 
   const burning = !!plan?.burnRaw;
-  const returnToSelection = rewards && error && !plan;
-  const description = rewards ? plural(rewards.rewards.length, "reward") +
-    (closes.length ? " · " + plural(closes.length, "empty account") : "") : plural(recovery ? 1 : closes.length, "account");
-  return <ReviewScreen open title={rewards ? "Gasless claim · Pump.fun" : recovery ? "Gasless recovery · Stranded SOL" : burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
+  const returnToSelection = batch && error && !plan;
+  const description = batch ? plural(batch.rewards.length + closes.length + batch.recoveries.length, "item") +
+    " · 1 transaction" : plural(recovery ? 1 : closes.length, "account");
+  return <ReviewScreen open title={batch ? "Gasless SOL claim" : recovery ? "Gasless recovery · Stranded SOL" : burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
     description={shortAddress(owner.toBase58()) + " · " + description}
     dismissible={!phase} onClose={() => onClose(!!error && !returnToSelection)}
     actions={!phase && <>
@@ -164,8 +165,9 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
       <div className={`${styles.details} space-y-4 text-14`}>
         <p className="text-mid">{recovery
           ? "Recover the SOL above the rent minimum. Your tokens stay in the account."
-          : rewards
-          ? "Claim SOL from Pump.fun into your wallet." + (closes.length ? " The selected empty token accounts will also close." : " No accounts will close.")
+          : batch
+          ? "No tokens will be burned or swapped." + (closes.length ? " Only the listed rent accounts will close." : " No accounts will close.") +
+            (batch.recoveries.length ? " Stranded SOL sources stay open." : "")
           : burning
           ? "The selected USDC will be permanently destroyed before closing the accounts. You receive SOL from the account deposits only."
           : "Only empty accounts will close. No tokens will be burned or swapped."} SolCleanup pays the network fee.</p>
@@ -174,16 +176,18 @@ function TransactionReview({ owner, sponsor, selection, onClose, onComplete }: R
             <span className="break-words">{a.amount > 0n ? <strong className="text-warn">
               <Flame size={16} aria-hidden className={`${styles.flame} mr-1 inline-block align-text-bottom`} />
               Burn {units(a.amount, 6)} USDC</strong> :
+              a.withdrawal !== undefined ? "Stranded SOL · Keep open" :
+              a.pumpClose ? (a.reward ? "Pump.fun cashback + rent · Close" : a.pumpClose.label + " rent · Close") :
               a.reward === "pumpCreator" ? "Pump.fun creator fees" : a.reward === "pump" ? "Pump.fun cashback" :
-              recovery?.kind ?? (closes[i]?.symbol || shortAddress(a.mint))} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
+              recovery?.kind ?? ((closes[i]?.symbol || shortAddress(a.mint)) + " · Close")} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
             {!recovery && <span className="font-mono text-12">{sol(a.lamports)}</span>}
           </li>)}</ul>
         <dl className="grid grid-cols-[1fr_auto] gap-2 text-mid [&_dd]:text-right [&_dd]:font-mono">
           {plan.reserve !== undefined && <><dt>Rent left in account</dt><dd>{sol(plan.reserve)}</dd></>}
-          <dt>{recovery ? "Stranded SOL" : rewards ? "Total before fees" : "Rent recovered"}</dt><dd>{sol(plan.gross)}</dd>
+          <dt>{recovery ? "Stranded SOL" : batch ? "Total before fees" : "Rent recovered"}</dt><dd>{sol(plan.gross)}</dd>
           <dt>Your network fee</dt><dd>0 SOL</dd>
         </dl>
-        <ServiceFeeNotice rows={[[(recovery ? "Gasless recovery · " : rewards ? "Gasless claim · " : "Gasless cleanup · ") + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
+        <ServiceFeeNotice rows={[[(recovery ? "Gasless recovery · " : batch ? "Gasless claim · " : "Gasless cleanup · ") + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
         {burning && <label className={`${styles.consent} flex cursor-pointer items-start gap-3 rounded-xl border border-warn/40 p-3 text-warn`}>
           <input type="checkbox" className="mt-0.5 size-4 shrink-0" checked={acceptedBurn}
             onChange={e => setAcceptedBurn(e.target.checked)} />

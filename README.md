@@ -164,7 +164,7 @@ they succeed.
 - **3.5% of stranded SOL** withdrawn with standard recovery, and **3% of swap proceeds**.
 - **3.5% of rent recovered through standard cleanup** (`FEE_BPS = 350` in
   [`lib/config.ts`](lib/config.ts)), rounded down to the lamport.
-- **5% of sponsored rent, eligible Pump.fun SOL rewards or separately recovered excess SOL** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
+- **5% of the combined sponsored rent, eligible Pump.fun SOL rewards and excess SOL** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
 - No service fee on compressed-NFT burns, which return no rent.
 - Fee wallet:
   [`HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp`](https://solscan.io/account/HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp)
@@ -342,13 +342,13 @@ supabase/           database schema for referrals and rate limits
 
 ## Optional gasless cleanup
 
-A connected wallet below 10,000 lamports can review up to eight eligible SPL Token or Token-2022 accounts. The owner signs the closes and receives rent less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Proceeds must cover the minimum wallet balance.
+A connected wallet below 10,000 lamports can review up to eight eligible items in one transaction. The owner signs once and receives the combined proceeds less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Proceeds must cover the minimum wallet balance.
 
-Sponsored Pump.fun claims support native SOL creator fees and cashback. Combine them with empty token accounts for up to eight sources, without burns. The server derives the vaults from the signing wallet, checks the balances above rent and simulates the exact net payout. One 5% fee applies to the combined proceeds. Only the rent portion participates in referrals. On batches with rewards the retained fee must cover at least three times the quoted network fee, including priority fees. If the amount is too small, combine eligible sources, wait for rewards to grow or fund the wallet for standard claims.
+Sponsored Pump.fun claims support native SOL creator fees and cashback. Combine them with eligible Pump.fun and PumpSwap rent, empty token accounts and stranded SOL. Cashback is claimed before its rent account closes. These two items share one source and count separately toward the limit. The server derives the vaults from the signing wallet, checks the balances above rent and simulates the exact net payout. One 5% fee applies to the combined proceeds. Only rent and excess SOL participate in referrals. On batches with rewards the retained fee must cover at least three times the quoted network fee, including priority fees. If the amount is too small, combine eligible sources, wait for rewards to grow or fund the wallet for standard claims.
 
-Stranded SOL can be recovered separately from one directly controlled token account or mint. The 5% gasless fee applies to the excess only. The account stays open and no tokens are burned. Selecting a recovery replaces other selections.
+Stranded SOL recovery withdraws only the excess from directly controlled token accounts or mints. Each source stays open. Selecting a recovery replaces a close of the same account because that close would already return the excess.
 
-Quick selection includes empty accounts only. Users can also select native Solana USDC accounts holding less than 0.01 USDC combined. The review requires explicit confirmation of the permanent burn. Each checked burn and close executes in the same transaction. Other token burns, swaps, rewards, wrapped SOL and accounts requiring harvest are excluded.
+**Select all ready** excludes burns. In a separate review, users can manually select native Solana USDC accounts holding less than 0.01 USDC combined. The review requires explicit confirmation of the permanent burn. Each checked burn and close executes in the same transaction. Other token burns, swaps, rewards, wrapped SOL and accounts requiring harvest are excluded.
 
 1. Use a dedicated low-balance Solana fee payer. Keep its key separate from user, treasury and admin keys. Fund only the amount you are willing to spend on fees plus the account rent minimum.
 2. Netlify production builds read `NEXT_PUBLIC_SPONSOR_ADDRESS` from `netlify.toml`. When rotating the sponsor, update the public address there and in your local build environment. Set `GASLESS_SPONSOR_SECRET_KEY` as a production-only secret available to Functions. Use the dedicated sponsor's 64-byte Solana keypair encoded in Base58 or padded Base64. Never enter a recovery phrase. Keep the key out of chat, public variables, preview builds and online converters.

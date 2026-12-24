@@ -47,7 +47,7 @@ export async function reserveSponsor(owner: string) {
 export async function submitGasless(connection: Connection, sponsor: Keypair, body: unknown,
   reserve = reserveSponsor) {
   check(body && typeof body === "object");
-  const { accounts, transaction, code, expectedExcess } = body as Record<string, unknown>;
+  const { accounts, transaction, code, expectedExcess, operations } = body as Record<string, unknown>;
   check(Array.isArray(accounts) && accounts.length > 0 && accounts.length <= MAX_SPONSORED &&
     accounts.every(a => typeof a === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)) &&
     new Set(accounts).size === accounts.length && typeof transaction === "string" &&
@@ -72,7 +72,7 @@ export async function submitGasless(connection: Connection, sponsor: Keypair, bo
     check(!error && data);
     referral = { wallet: data.wallet, shareBps: data.share_bps };
   }
-  await prepareGasless(connection, sponsor.publicKey, owner, accounts, referral, tx, expectedExcess);
+  await prepareGasless(connection, sponsor.publicKey, owner, accounts, referral, tx, expectedExcess, [], operations);
   check(await reserve(owner.toBase58()), "Gasless cleanup is busy. Wait two minutes and review again.");
   tx.sign([sponsor]);
   const signature = bs58.encode(tx.signatures[0]!);

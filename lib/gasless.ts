@@ -11,12 +11,15 @@ import {
 } from "./config";
 import type { ScannedAccount } from "./scan";
 import { gaslessQuote, mustPreserve } from "./cleanup";
-import { directAuthority, inspectSource, withdrawExcess } from "./discover/stranded";
+import { directAuthority, inspectSource, withdrawExcess, type Recovery } from "./discover/stranded";
 import { type Balance, USDC } from "./discover/balances";
 import { computeIssue, sizeIssue, V0_PACKET_BYTES } from "./walletBudget";
 import { sol } from "./discover/transaction";
 import { rentFloor } from "./excess";
-import { accumulatorAddress, nativeCreatorVault, nativeRewardInstruction, PUMP_PROGRAM_ID, PUMP_PROGRAMS, validateAccumulator } from "./pump";
+import {
+  accumulatorAddress, createClosePumpRewardsInstruction, fetchPumpRewards, nativeCreatorVault, nativeRewardInstruction,
+  PUMP_PROGRAM_ID, PUMP_PROGRAMS, type PumpRewardInfo, validateAccumulator,
+} from "./pump";
 import { vaultBalanceGuard } from "./walletClose";
 import { walletDifference } from "./walletBatch";
 
@@ -29,10 +32,15 @@ const REWARD_COST_MULTIPLE = 3;
 const defaultCost = LOW_BALANCE + Math.ceil(UNITS * PRICE / 1e6);
 
 type NativeReward = { source: "pumpCreator" | "pump"; address: string; lamports: number };
-export type RewardSelection = { kind: "rewards"; closes: ScannedAccount[]; rewards: NativeReward[] };
+export type SponsoredBatch = {
+  kind: "batch"; closes: ScannedAccount[]; rewards: NativeReward[]; recoveries: Recovery[];
+};
 
-export function gaslessRewards(rows: { source: string; items: Balance[] }[], closes: ScannedAccount[]): RewardSelection | null {
-  if (!rows.length || rows.length + closes.length > MAX_SPONSORED || !closes.every(sponsorable)) return null;
+export function gaslessBatch(rows: { source: string; items: Balance[] }[], closes: ScannedAccount[],
+  recoveries: Recovery[] = []): SponsoredBatch | null {
+  if (!rows.length && !recoveries.length && !closes.some(a => a.kind === "pump")) return null;
+  if (rows.length + closes.length + recoveries.length > MAX_SPONSORED ||
+      !closes.every(a => sponsorable(a) || pumpRent(a))) return null;
   const rewards: NativeReward[] = [];
   for (const { source, items } of rows) {
     const item = items[0];
@@ -43,7 +51,34 @@ export function gaslessRewards(rows: { source: string; items: Balance[] }[], clo
   }
   // Release rent first, then cashback, before collecting creator fees.
   rewards.sort((a, b) => Number(a.source === "pumpCreator") - Number(b.source === "pumpCreator"));
-  return { kind: "rewards", closes, rewards };
+  for (const a of closes) {
+    const paired = rewards.find(r => r.address === a.address);
+    if (a.pump?.cashbackLamports || paired) {
+      if (!pumpRent(a) || paired?.source !== "pump" || paired.lamports !== a.pump?.cashbackLamports) return null;
+    }
+  }
+  const unique = new Set([...closes, ...recoveries].map(a => a.address));
+  if (unique.size !== closes.length + recoveries.length || rewards.some(r => recoveries.some(a => a.address === r.address))) return null;
+  return { kind: "batch", closes, rewards, recoveries };
+}
+
+export const pumpRent = (a: ScannedAccount) => a.kind === "pump" && a.status === "empty" &&
+  a.closable && !a.frozen && !a.burn && a.amountRaw === "0" && a.pump?.programId === a.programId &&
+  PUMP_PROGRAMS.some(program => program.id === a.programId);
+
+export function batchGross(batch: SponsoredBatch) {
+  return [...batch.closes, ...batch.rewards].reduce((sum, a) => sum + a.lamports, 0) +
+    batch.recoveries.reduce((sum, a) => sum + a.excess, 0);
+}
+
+// One address per source even if claiming cashback and then closing its accumulator.
+export function batchRequest(batch: SponsoredBatch) {
+  const pumpCloses = batch.closes.filter(pumpRent).map(a => a.address);
+  const withdrawals = batch.recoveries.map(({ address, excess }) => ({ address, excess }));
+  return {
+    addresses: [...new Set([...batch.closes, ...batch.recoveries, ...batch.rewards].map(a => a.address))],
+    operations: { pumpCloses, withdrawals },
+  };
 }
 
 // Estimate for the slider. The sponsor checks the actual fee of the signed
@@ -69,7 +104,7 @@ export function sponsorable(a: ScannedAccount) {
     a.mint !== WSOL_MINT && a.mint !== NATIVE_MINT_2022.toBase58();
 }
 
-// Manual review only. The quick selection and rent reward paths stay empty-only.
+// Only a manual USDC selection may add burns to sponsored token account closes.
 export function sponsorableSelection(rows: ScannedAccount[]) {
   if (!rows.length || rows.length > MAX_SPONSORED) return false;
   let total = 0n;
@@ -122,17 +157,38 @@ async function readConfirmed<T>(read: () => Promise<T>, stale?: (result: T) => b
 
 type Referral = { wallet: string; shareBps: number };
 type Source = { address: string; programId: string; lamports: number; mint: string; amount: bigint;
-  reward?: NativeReward["source"]; rewardReserve?: number };
+  reward?: NativeReward["source"]; rewardReserve?: number; pumpClose?: PumpRewardInfo; withdrawal?: number };
+
+type Operations = ReturnType<typeof batchRequest>["operations"];
+function validateOperations(input: unknown, addresses: string[]): asserts input is Operations {
+  check(input && typeof input === "object");
+  const { pumpCloses, withdrawals } = input as Operations;
+  check(Array.isArray(pumpCloses) && Array.isArray(withdrawals) && pumpCloses.length <= 2 &&
+    withdrawals.length + pumpCloses.length <= addresses.length &&
+    withdrawals.every(w => w && typeof w === "object" && Number.isSafeInteger(w.excess) && w.excess > 0));
+  const requested = [...pumpCloses, ...withdrawals.map(w => w.address)];
+  check(new Set(requested).size === requested.length && requested.every(a => addresses.includes(a)));
+}
 
 // Both sides construct the same allowlisted operation from their own RPC. The
 // server never takes balances, programs, fee recipients or percentages from JSON.
 export async function prepareGasless(connection: Connection, sponsor: PublicKey, owner: PublicKey,
-  addresses: string[], referral: Referral | null, review?: ScannedAccount[] | VersionedTransaction, expectedExcess?: number, rewards: NativeReward[] = []) {
+  addresses: string[], referral: Referral | null, review?: ScannedAccount[] | VersionedTransaction, expectedExcess?: number,
+  rewards: NativeReward[] = [], operations: unknown = { pumpCloses: [], withdrawals: [] }) {
   const signed = Array.isArray(review) ? undefined : review;
   const selection = Array.isArray(review) ? review : undefined;
   if (rewards.length) check(selection && expectedExcess === undefined);
-  if (selection) check(selection.length + rewards.length === addresses.length &&
-    (rewards.length ? selection.every(sponsorable) : sponsorableSelection(selection)));
+  validateOperations(operations, addresses);
+  const { pumpCloses, withdrawals } = operations;
+  const mixed = pumpCloses.length > 0 || withdrawals.length > 0;
+  if (mixed) check(expectedExcess === undefined && (selection || signed));
+  if (selection) {
+    check(selection.length + rewards.length + withdrawals.length <= MAX_SPONSORED);
+    const expected = [...new Set([...selection, ...withdrawals, ...rewards].map(a => a.address))];
+    check(expected.length === addresses.length && expected.every((a, i) => a === addresses[i]));
+    check(mixed || rewards.length ? selection.every(a => sponsorable(a) ||
+      (pumpRent(a) && pumpCloses.includes(a.address))) : sponsorableSelection(selection));
+  }
   const treasury = new PublicKey(FEE_WALLET);
   const ref = referral && referral.wallet !== owner.toBase58() && referral.wallet !== FEE_WALLET &&
     referral.wallet !== sponsor.toBase58() ? new PublicKey(referral.wallet) : null;
@@ -150,17 +206,10 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     wallet.lamports < LOW_BALANCE), "Wallet balance changed. Rescan to continue.");
   check(payer && payer.owner.equals(SystemProgram.programId) && !payer.data.length &&
     payer.lamports >= minimum + MAX_SPONSOR_FEE && service, "Gasless cleanup is unavailable right now.");
-  // Excess withdrawals leave the source open. Never mix them with burns or closes.
-  const sourceInfo = states[3];
-  let recovery: Awaited<ReturnType<typeof inspectSource>> | undefined;
-  if (expectedExcess !== undefined) {
-    check(!selection && sources.length === 1 && sourceInfo && supported(sourceInfo.owner.toBase58()));
-    const item = await inspectSource(connection, sources[0]!, sourceInfo);
-    check(directAuthority(item) && item.authority === owner.toBase58() && item.excess === expectedExcess,
-      "The stranded SOL amount or authority changed. Rescan this account.");
-    recovery = item;
-  }
-  const reserve = recovery?.reserve;
+  if (expectedExcess !== undefined) check(!selection && sources.length === 1);
+  // Reuse the scanner's full checks, including stable and wrapped cashback,
+  // pending incentives and volume. Match these reads against the snapshot.
+  const pumpAccounts = pumpCloses.length ? await fetchPumpRewards(connection, owner) : [];
   // Only deterministic wallet PDAs qualify. Never take a program, instruction,
   // vault recipient or reward amount from the submit request.
   const creator = nativeCreatorVault(owner);
@@ -168,26 +217,49 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
   const rows: Source[] = await Promise.all(sources.map(async (source, i): Promise<Source> => {
     const info = states[i + 3];
     check(info && !info.executable && Number.isSafeInteger(info.lamports) && info.lamports > 0);
+    const address = source.toBase58();
+    const excess = expectedExcess ?? withdrawals.find(w => w.address === address)?.excess;
+    if (excess !== undefined) {
+      check(supported(info.owner.toBase58()) && !selection?.some(a => a.address === address));
+      const item = await inspectSource(connection, source, info);
+      check(directAuthority(item) && item.authority === owner.toBase58() && item.excess === excess,
+        "The stranded SOL amount or authority changed. Rescan this account.");
+      return { address, programId: item.program, lamports: item.excess, mint: item.mint ?? address,
+        amount: 0n, withdrawal: item.reserve };
+    }
+    if (pumpCloses.includes(address)) {
+      const live = pumpAccounts.find(a => a.address === address);
+      check(live && live.lamports === info.lamports && live.info.programId === info.owner.toBase58() &&
+        (!live.reasons.length || live.info.cashbackLamports),
+        "Pump rent or pending rewards changed. Rescan before closing.");
+      const claim = live.info.cashbackLamports;
+      if (selection) {
+        const close = selection[i];
+        const paired = rewards.find(r => r.address === address);
+        check(close && pumpRent(close) && close.address === address && close.programId === live.info.programId &&
+          close.lamports === info.lamports - (claim ?? 0) && close.pump?.cashbackLamports === claim &&
+          (claim ? paired?.source === "pump" && paired.lamports === claim : !paired));
+      }
+      return { address, programId: live.info.programId, mint: "", amount: 0n, lamports: info.lamports,
+        pumpClose: live.info, reward: claim ? "pump" : undefined };
+    }
     const reward = source.equals(creator) ? "pumpCreator" : source.equals(cashback) ? "pump" : null;
     if (reward) {
-      check(!recovery && (signed || selection));
+      check(signed || selection);
       const programId = info.owner.toBase58();
       if (reward === "pumpCreator") check(info.owner.equals(SystemProgram.programId) && !info.data.length);
       else check(!validateAccumulator(Buffer.from(info.data), programId, owner, PUMP_PROGRAMS[0]!));
       const rewardReserve = reward === "pumpCreator" ? minimum : await rentFloor(connection, info.data.length);
       const lamports = info.lamports - rewardReserve;
-      const address = source.toBase58();
       check(lamports > 0);
       if (selection) {
-        const item = rewards[i - selection.length];
+        const item = rewards.find(r => r.address === address);
         check(item && item.address === address && item.source === reward && item.lamports === lamports,
           "The Pump.fun reward changed. Rescan to review the new amount.");
       }
       return { address, programId, lamports, mint: WSOL_MINT, amount: 0n, reward, rewardReserve };
     }
     check(supported(info.owner.toBase58()));
-    if (recovery) return { address: recovery.address, programId: recovery.program,
-      lamports: recovery.excess, mint: recovery.mint ?? recovery.address, amount: 0n };
     const account = unpackAccount(source, info, info.owner);
     check(account.owner.equals(owner) && (!account.closeAuthority || account.closeAuthority.equals(owner)) &&
       account.isInitialized && !account.isFrozen && !account.isNative &&
@@ -206,9 +278,12 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     } else if (!signed) check(account.amount === 0n);
     return { address: source.toBase58(), programId, lamports: info.lamports, mint, amount: account.amount };
   }));
+  const reserve = expectedExcess === undefined ? undefined : rows[0]?.withdrawal;
   const hasRewards = rows.some(a => a.reward);
+  if (selection) check(rows.filter(a => a.reward).length === rewards.length);
+  check(rows.length + rows.filter(a => a.pumpClose && a.reward).length <= MAX_SPONSORED);
   const burnRaw = rows.reduce((total, row) => total + row.amount, 0n);
-  check(!hasRewards || burnRaw === 0n);
+  check(!(mixed || hasRewards) || burnRaw === 0n);
   check(burnRaw < USDC_CENT, "Select less than 0.01 USDC in total for gasless cleanup.");
   const gross = rows.reduce((n, a) => n + a.lamports, 0);
   check(Number.isSafeInteger(gross * 10_000));
@@ -225,8 +300,10 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
       ? "This recovery alone is below the minimum wallet balance. Add SOL or recover more rent first."
       : "Select more empty accounts to meet Solana’s minimum wallet balance.");
   }
-  // Referrals share the rent fee only, never the reward portion.
-  const shareable = hasRewards ? gaslessQuote(rows.reduce((n, a) => n + (a.reward ? 0 : a.lamports), 0)).fee : fee;
+  // Exclude reward proceeds even when the same source also returns a rent deposit.
+  const rewardTotal = rows.reduce((sum, row) =>
+    row.reward ? sum + (row.pumpClose?.cashbackLamports ?? row.lamports) : sum, 0);
+  const shareable = gaslessQuote(gross - rewardTotal).fee;
   const share = ref && referral ? Math.floor(shareable * clampShareBps(referral.shareBps) / 10_000) : 0;
   const referralFee = ref && (states.at(-1) || share >= minimum) ? share : 0;
   const instructions = [
@@ -234,7 +311,11 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: PRICE }),
     ...rows.flatMap((a, i) => {
       const source = sources[i]!;
-      if (reserve !== undefined) return [withdrawExcess(source, owner, new PublicKey(a.programId))];
+      if (a.withdrawal !== undefined) return [withdrawExcess(source, owner, new PublicKey(a.programId))];
+      if (a.pumpClose) {
+        const close = createClosePumpRewardsInstruction(owner, a.address, a.pumpClose);
+        return a.reward ? [vaultBalanceGuard(source, BigInt(a.lamports)), nativeRewardInstruction(owner, a.reward), close] : [close];
+      }
       if (a.reward) return [vaultBalanceGuard(source, BigInt(a.lamports + a.rewardReserve!)),
         nativeRewardInstruction(owner, a.reward)];
       const close = createCloseAccountInstruction(source, owner, owner, [], new PublicKey(a.programId));
@@ -275,13 +356,13 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
   }
   check(!sim.err && after && after.length === keys.length && after[0]?.lamports === balance + net &&
     after[1]?.lamports === payer.lamports - cost && after[2]?.lamports === service.lamports + fee - referralFee &&
-    (reserve === undefined ? rows.every((row, i) => {
+    rows.every((row, i) => {
       const post = after[i + 3];
-      if (!row.reward) return post === null || post?.lamports === 0;
+      if (row.withdrawal !== undefined) return post?.lamports === row.withdrawal && post.owner === row.programId &&
+        post.data[1] === "base64" && post.data[0] === states[i + 3]!.data.toString("base64");
+      if (row.pumpClose || !row.reward) return post === null || post?.lamports === 0;
       return !!post && post.lamports === row.rewardReserve && post.owner === row.programId;
-    }) :
-      after[3]?.lamports === reserve && after[3].owner === sourceInfo?.owner.toBase58() &&
-      after[3].data[1] === "base64" && after[3].data[0] === sourceInfo.data.toString("base64")) &&
+    }) &&
     (!referralFee || after.at(-1)?.lamports === (states.at(-1)?.lamports ?? 0) + referralFee) &&
     (signed || !computeIssue(UNITS, sim.unitsConsumed, rows.length)),
     "Cleanup simulation did not match the expected return. Rescan and try again.");

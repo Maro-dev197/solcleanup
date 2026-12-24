@@ -36,8 +36,11 @@ programs directly to their maintainers.
   explicitly reviewed USDC burns below 0.01 USDC total.
   Sponsored Pump.fun claims use only wallet-derived SOL creator and cashback accounts,
   guard balances before collection and verify the remaining reserves in simulation.
-  They can include empty closes but no burns. The retained fee must cover three times the network cost.
-  A separate excess withdrawal requires a single directly controlled source,
+  They can include eligible Pump.fun and PumpSwap rent, empty token account closes
+  and excess withdrawals. Burns are excluded. The retained fee must cover three times the network cost.
+  The server checks wallet-derived Pump accounts for outstanding rewards before closing.
+  It claims paired SOL cashback before closing its source and counts the balance once.
+  Each excess withdrawal requires a distinct, directly controlled source,
   unchanged account data and the exact rent minimum after simulation.
   The server checks the SPL program, mint and exact raw balance for each
   burn. See [sponsor setup](README.md#optional-gasless-cleanup).

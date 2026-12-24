@@ -4,10 +4,10 @@ import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { type Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../lib/config";
-import { nativeRewardInstruction, PUMP_PROGRAM_ID } from "../lib/pump";
-import { gaslessRewards, rewardShortfall, MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
+import { accumulatorAddress, createClosePumpRewardsInstruction, fetchPumpRewards, nativeRewardInstruction, PUMP_PROGRAM_ID, PUMP_PROGRAMS } from "../lib/pump";
+import { batchGross, batchRequest, gaslessBatch, rewardShortfall, MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
 import { USDC } from "../lib/discover/balances";
-import { defaultSelection, bulkEligible, recoveryRows, toggleSelection } from "../lib/discover/selection";
+import { defaultSelection, bulkEligible, protectDestinations, recoveryRows, rewardRows, toggleSelection } from "../lib/discover/selection";
 import { feeFor, type ScannedAccount } from "../lib/scan";
 import { gaslessQuote } from "../lib/cleanup";
 import { parseSponsorKey, submitGasless } from "../lib/server/gasless";
@@ -111,15 +111,15 @@ function recoveryFixture(mint = false) {
   return { ...f, post, recover, send, reserve, excess };
 }
 
-test("stranded SOL is a distinct, manual, exclusive choice even when a close includes it", () => {
+test("stranded SOL replaces only the close of the same account", () => {
   const { row } = usdcFixture();
   const [source] = recoveryRows({ partial: false, items: [{ kind: "Token account", address: row.address,
     balance: 1488440, space: 165, excess: 733965, inRent: true }] });
   assert.ok(source && !bulkEligible(source));
   const recovery = toggleSelection(new Set([row.address, "claim:fees:0"]), source.id);
-  assert.deepEqual([...recovery], [source.id]);
-  assert.deepEqual([...toggleSelection(recovery, row.address)], [row.address]);
-  assert.equal(toggleSelection(recovery, source.id).size, 0);
+  assert.deepEqual([...recovery], ["claim:fees:0", source.id]);
+  assert.deepEqual([...toggleSelection(recovery, row.address)], ["claim:fees:0", row.address]);
+  assert.deepEqual([...toggleSelection(recovery, source.id)], ["claim:fees:0"]);
 });
 
 test("zero SOL sponsored recovery keeps USDC or a controlled mint intact and signs only withdrawal and fee", async () => {
@@ -374,6 +374,14 @@ test("portfolio, receipts and admin attribute sponsored rent to the owner", () =
     assert.equal(toRow("sig", 1, tx).wallet, owner);
     assert.equal(toRow("sig", 1, tx).accounts, 0);
   }
+  for (const { id, label } of PUMP_PROGRAMS) {
+    const address = accumulatorAddress(f.owner.publicKey, id).toBase58();
+    const ix = createClosePumpRewardsInstruction(f.owner.publicKey, address, { programId: id, label });
+    tx.transaction.message.instructions[0] = { programId: ix.programId,
+      accounts: ix.keys.map(k => k.pubkey), data: bs58.encode(ix.data) };
+    assert.equal(toRow("sig", 1, tx).wallet, owner);
+    assert.equal(readClaim(owner, "sig", tx)?.receivedLamports, f.net);
+  }
 });
 
 function rewardFixture(amount: number, source: "pumpCreator" | "pump" = "pumpCreator", empty = false) {
@@ -410,7 +418,7 @@ function rewardFixture(amount: number, source: "pumpCreator" | "pump" = "pumpCre
     ] } }),
   });
   const row = { source, items: [{ label: source, amount: "SOL", account: address, lamports: BigInt(amount) }] };
-  const selection = gaslessRewards([row], closes)!;
+  const selection = gaslessBatch([row], closes)!;
   const preview = () => prepareGasless(f.rpc, f.sponsor.publicKey, owner, f.accounts, null, closes, undefined, selection.rewards);
   return { ...f, preview, row, vault, post, ix, selection };
 }
@@ -458,10 +466,10 @@ test("Pump.fun SOL claims verify both wallet PDAs, preserve rent and enforce 3x 
 test("gasless rewards reject token payouts, burns, spoofed vaults and stale balances", async () => {
   const f = rewardFixture(900_000);
   const item = f.row.items[0]!;
-  assert.equal(gaslessRewards([{ ...f.row, items: [{ ...item, mint: USDC }] }], []), null);
-  assert.equal(gaslessRewards([f.row, f.row], []), null);
-  assert.equal(gaslessRewards([{ ...f.row, source: "stake" }], []), null);
-  assert.equal(gaslessRewards([f.row], [usdcFixture().row]), null);
+  assert.equal(gaslessBatch([{ ...f.row, items: [{ ...item, mint: USDC }] }], []), null);
+  assert.equal(gaslessBatch([f.row, f.row], []), null);
+  assert.equal(gaslessBatch([{ ...f.row, source: "stake" }], []), null);
+  assert.equal(gaslessBatch([f.row], [usdcFixture().row]), null);
   const plan = await f.preview();
   plan.tx.sign([f.owner]);
   f.vault.lamports++;
@@ -494,4 +502,72 @@ test("sponsorship off by default, cross-origin requests refused and missing shar
     accounts: f.accounts, transaction: Buffer.from(tx.serialize()).toString("base64"),
   }), /busy/);
   assert.equal(f.state.sent.length, 0);
+});
+
+test("zero SOL selects cashback, both Pump rents and stranded SOL once without burning PUMP or a cNFT", async () => {
+  const f = fixture(1);
+  const owner = f.owner.publicKey;
+  const token = f.sources[0]!;
+  token.owner = new PublicKey(TOKEN_2022_PROGRAM_ID);
+  token.data.writeBigUInt64LE(1n, 64);
+  token.lamports = 1_539_240;
+  const pumps = PUMP_PROGRAMS.map(({ id }) => {
+    const data = Buffer.alloc(137);
+    data.set([86, 255, 112, 14, 102, 53, 154, 250]);
+    owner.toBuffer().copy(data, 8);
+    return { owner: new PublicKey(id), data, lamports: 1_346_200 };
+  });
+  const post = { lamports: 780_225, owner: TOKEN_2022_PROGRAM_ID, data: [token.data.toString("base64"), "base64"] };
+  Object.assign(f.rpc, {
+    getMultipleAccountsInfoAndContext: async () => ({ context: { slot: 1 },
+      value: [null, f.state.payer, system(4_000_000), ...pumps, token] }),
+    getMultipleAccountsInfo: async () => [...pumps, null, null],
+    getMinimumBalanceForRentExemption: async (space: number) => space === 137 ? 682_375 : space ? 780_225 : 329_600,
+    getAccountInfo: async () => null,
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 36015, accounts: [
+      system(3_278_845), system(4_988_200), system(4_172_570), null, null, post,
+    ] } }),
+  });
+  const rent = (await fetchPumpRewards(f.rpc, owner)).map(a => ({
+    address: a.address, kind: "pump", amountRaw: "0", programId: a.info.programId, pump: a.info,
+    lamports: a.lamports - (a.info.cashbackLamports ?? 0), status: a.reasons.length ? "protected" : "empty",
+    closable: !a.reasons.length, burn: false, reasons: a.reasons,
+  } as ScannedAccount));
+  const claims = rewardRows({ pump: { items: [{ label: "Cashback", amount: "SOL", account: rent[0]!.address, lamports: 663825n }] } });
+  const stranded = recoveryRows({ partial: false, items: [{ kind: "Token account", address: f.accounts[0]!,
+    balance: token.lamports, space: 165, excess: 759_015, inRent: false }] });
+  const burns = ["token", "cnft"].map((kind, i) => ({ kind, address: i ? key().toBase58() : f.accounts[0],
+    amountRaw: "1", status: "dust", burn: true, closable: true } as ScannedAccount));
+  const accounts = protectDestinations(owner, [...rent, ...burns], claims);
+  const ids = defaultSelection(accounts, claims, stranded);
+  assert.equal(ids.size, 4);
+  assert.ok(burns.every(a => !ids.has(a.address) && !bulkEligible(a)));
+  const closes = accounts.filter(a => ids.has(a.address));
+  assert.equal(gaslessBatch([], closes), null);
+  assert.equal(gaslessBatch(claims, closes, [stranded[0]!.item, stranded[0]!.item]), null);
+  assert.equal(gaslessBatch(claims, closes, [{ ...stranded[0]!.item, address: closes[0]!.address }]), null);
+  const batch = gaslessBatch(claims, closes, stranded.map(a => a.item))!;
+  assert.equal(batchGross(batch), 3_451_415);
+  const { addresses, operations } = batchRequest(batch);
+  assert.equal(addresses.length, 3);
+  const preview = () => prepareGasless(f.rpc, f.sponsor.publicKey, owner, addresses, null, closes, undefined, batch.rewards, operations);
+  const plan = await preview();
+  assert.equal(plan.net, 3_278_845);
+  assert.equal(plan.fee, 172_570);
+  assert.equal(plan.burnRaw, 0n);
+  plan.tx.sign([f.owner]);
+  const send = (ops: unknown) => submitGasless(f.rpc, f.sponsor, {
+    accounts: addresses, operations: ops, transaction: Buffer.from(plan.tx.serialize()).toString("base64"),
+  }, async () => true);
+  await assert.rejects(send({ ...operations, withdrawals: [{ address: addresses[2], excess: 759_016 }] }));
+  await assert.rejects(send({ ...operations, pumpCloses: [addresses[0], addresses[0]] }));
+  pumps[1]!.data[40] = 1;
+  await assert.rejects(send(operations), /Pump rent/);
+  pumps[1]!.data[40] = 0;
+  post.lamports--;
+  await assert.rejects(send(operations), /simulation/);
+  post.lamports++;
+  assert.equal(f.state.sent.length, 0);
+  await send(operations);
+  assert.equal(f.state.sent.length, 1);
 });

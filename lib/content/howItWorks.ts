@@ -23,11 +23,11 @@ export const HOW_STEPS: HowStep[] = [
   {
     id: "review",
     title: "Review",
-    text: "Connect the same wallet in App. Ready groups eligible rewards and empty accounts. Uncheck anything you want to keep. You receive rewards in their original tokens and your liquidity stays in place.",
+    text: "Connect the same wallet in App. Ready groups eligible rewards, rent refunds and stranded SOL. Uncheck anything you want to keep. You receive rewards in their original tokens and your liquidity stays in place.",
     details: [
       "SolCleanup deducts a service fee from recovered rent. Gasless cleanup uses a different rate and covers network fees.",
       "Reward fees come out of the asset you claim. Inactive stake withdrawals are exempt.",
-      "The token owner or mint authority can recover Stranded SOL separately. The account stays open and the service fee applies to the recovered excess.",
+      "Recovering stranded SOL keeps the source open. A gasless claim can combine it with eligible Pump.fun SOL rewards, Pump.fun and PumpSwap rent and empty token accounts.",
       `Sweep & Swap also works from Burn. ${swapRule} Choose up to ${SWAP_LIMIT} balances. Try changing the two selections in the example.`,
       "Each sale uses the full balance and its own Jupiter quote. A successful sale returns the original account’s rent. Swap and rent fees apply separately.",
       `A missing or failed route leaves the tokens in your wallet. Balances worth $${VALUE_THRESHOLD_USD} or more, unpriced tokens, NFTs, LP and staking tokens are never picked for you. Burns require confirmation and are permanent.`,

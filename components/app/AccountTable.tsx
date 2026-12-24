@@ -6,7 +6,7 @@
 import { motion, useReducedMotion } from "framer-motion";
 import { ArrowDown, ArrowUp, Coins, ExternalLink, Gem, Snowflake } from "lucide-react";
 import { sol } from "@/lib/discover/transaction";
-import { bulkEligible, rowKey, rewardUsd, type TableRow, type RewardRow } from "@/lib/discover/selection";
+import { rewardUsd, type TableRow, type RewardRow } from "@/lib/discover/selection";
 import { sourceInfo } from "@/components/scan/Rewards";
 
 import { formatAmount, formatSol, formatBalanceUsd, formatUsd, shortAddress } from "@/lib/format";
@@ -26,6 +26,7 @@ interface Props {
   prices: Map<string, number>;
   selected: Set<string>;
   onToggle: (address: string) => void;
+  pageIds: string[];
   onTogglePage: (select: boolean) => void;
   sort: Sort;
   onSort: (key: SortKey) => void;
@@ -70,11 +71,10 @@ function SortHeader({
   );
 }
 
-export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, sort, onSort, animationKey, disabled }: Props) {
+export function AccountTable({ rows, prices, selected, onToggle, pageIds, onTogglePage, sort, onSort, animationKey, disabled }: Props) {
   const reduce = useReducedMotion();
-  const selectableOnPage = rows.filter(bulkEligible);
-  const allOnPageSelected = selectableOnPage.length > 0 && selectableOnPage.every((r) => selected.has(rowKey(r)));
-  const someOnPageSelected = selectableOnPage.some((r) => selected.has(rowKey(r)));
+  const allOnPageSelected = pageIds.length > 0 && pageIds.every((r) => selected.has(r));
+  const someOnPageSelected = pageIds.some((r) => selected.has(r));
 
   return (
     <div className="overflow-hidden rounded-2xl border border-line bg-raised">
@@ -85,13 +85,13 @@ export function AccountTable({ rows, prices, selected, onToggle, onTogglePage, s
               <th scope="col" className="h-10 w-12 pl-4 pr-1 text-left">
                 <input
                   type="checkbox"
-                  aria-label="Select eligible accounts and rewards on this page"
+                  aria-label="Select ready items on this page without burns"
                   className="size-4 cursor-pointer accent-[var(--text-hi)] disabled:cursor-not-allowed"
                   checked={allOnPageSelected}
                   ref={(el) => {
                     if (el) el.indeterminate = !allOnPageSelected && someOnPageSelected;
                   }}
-                  disabled={disabled || selectableOnPage.length === 0}
+                  disabled={disabled || pageIds.length === 0}
                   onChange={(e) => onTogglePage(e.target.checked)}
                 />
               </th>

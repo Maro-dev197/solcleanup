@@ -23,17 +23,19 @@ export function recoveryRows(data?: Stranded): RecoveryRow[] {
   return data?.items.map(item => ({ kind: "stranded", id: "stranded:" + item.address, item })) ?? [];
 }
 
-// A recovery can be an alternative action on the exact account being closed.
+// Only the two actions on the same account conflict. The other sources stay selected.
 export function toggleSelection(selected: Set<string>, id: string) {
-  if (id.startsWith("stranded:")) return new Set<string>(selected.has(id) ? [] : [id]);
-  const next = new Set([...selected].filter(key => !key.startsWith("stranded:")));
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
+  const next = new Set(selected);
+  if (!next.delete(id)) {
+    next.delete(id.startsWith("stranded:") ? id.slice("stranded:".length) : "stranded:" + id);
+    next.add(id);
+  }
   return next;
 }
 
+// Bulk SOL recovery must never opt a wallet into burning a token or NFT.
 export const bulkEligible = (row: TableRow) => row.kind === "reward" ||
-  (row.kind !== "stranded" && row.closable && row.status !== "protected");
+  (row.kind === "stranded" ? !row.item.inRent : row.closable && !row.burn && row.status === "empty");
 
 // Empty and Burn tab counts omit manual-only closes and NFT burns.
 export function hasTableActions(accounts: ScannedAccount[], claims: RewardRow[]) {
@@ -68,10 +70,11 @@ function pairsWithCashback(a: ScannedAccount, rows: RewardRow[]) {
     item?.account === a.address && item.lamports === BigInt(a.pump.cashbackLamports);
 }
 
-export function defaultSelection(accounts: ScannedAccount[], rows: RewardRow[]) {
+export function defaultSelection(accounts: ScannedAccount[], rows: RewardRow[], recoveries: RecoveryRow[] = []) {
   return new Set([
     ...accounts.filter((a) => !a.burn && !a.frozen && (a.pump?.cashbackLamports ? pairsWithCashback(a, rows) : a.closable && a.status === "empty")).map((a) => a.address),
     ...rows.map((r) => r.id),
+    ...recoveries.filter(bulkEligible).map(r => r.id),
   ]);
 }
 

@@ -1,5 +1,5 @@
 import bs58 from "bs58";
-import { nativeRewardInstruction, PUMP_PROGRAM_ID } from "./pump";
+import { accumulatorAddress, createClosePumpRewardsInstruction, nativeRewardInstruction, PUMP_PROGRAMS, PUMP_PROGRAM_ID } from "./pump";
 import type { ParsedMessage } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from "./config";
 
@@ -10,6 +10,12 @@ export function claimOwnerIndex(message: ParsedMessage): number {
   if (!second?.signer || !second.writable) return 0;
   const owner = second.pubkey.toBase58();
   const recovered = message.instructions.some(ix => {
+    const pump = PUMP_PROGRAMS.find(p => p.id === ix.programId.toBase58());
+    if (pump && !("parsed" in ix) && ix.accounts.length === 4) {
+      const address = accumulatorAddress(second.pubkey, pump.id).toBase58();
+      const close = createClosePumpRewardsInstruction(second.pubkey, address, { programId: pump.id, label: pump.label });
+      return ix.data === bs58.encode(close.data) && close.keys.every((k, i) => ix.accounts[i]?.equals(k.pubkey));
+    }
     if (ix.programId.toBase58() === PUMP_PROGRAM_ID && !("parsed" in ix)) {
       return (["pumpCreator", "pump"] as const).some(source => {
         const expected = nativeRewardInstruction(second.pubkey, source);
