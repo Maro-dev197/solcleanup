@@ -483,7 +483,7 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
             <Section id="gasless" wallet={{ label: "Your network fee", value: "0 SOL" }}>
               <p>
                 If your wallet has little or no SOL, look for <strong className="font-medium text-hi">Gasless cleanup</strong> in App.
-                When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible token accounts.
+                When sponsorship is available, SolCleanup pays the network fee for up to {maxSponsored} eligible items.
                 For a separate stranded SOL recovery, select one source and keep the account open.
                 The gasless fee is <strong className="font-medium text-hi">{GASLESS_FEE_PERCENT_LABEL} of recovered SOL</strong>.
                 It replaces the standard {FEE_PERCENT_LABEL} fee.
@@ -491,10 +491,13 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
               <GaslessExample count={sponsoredCount} limit={maxSponsored} onChange={setSponsoredCount} />
               <ol className="list-decimal space-y-2 pl-5 marker:text-accent-ink">
                 <li>Use the card’s selection button if it appears. It replaces your selection with eligible empty accounts only.</li>
+                <li>You can claim Pump.fun creator fees and cashback paid in SOL together with eligible empty token accounts.
+                  The combined payout must leave your wallet at or above the Solana minimum. The service fee retained by SolCleanup
+                  must cover at least three times the network cost. For smaller rewards, wait for more SOL or use a funded wallet.</li>
                 <li>To close an account holding a tiny USDC balance, select it manually. The combined balance must be below 0.01 USDC.
                   Confirm the exact amount to burn. Burning permanently destroys the USDC and returns only the account’s SOL deposit after fees.</li>
                 <li>Slide to review gasless cleanup. Check the addresses and net SOL. Choose “View fee breakdown in Docs” to see the charge before signing.</li>
-                <li>After confirmation, rescan to review other actions. Rewards, swaps, other burns and OpenOrders closures require a separate transaction.</li>
+                <li>After confirmation, rescan to review other actions. Other rewards, swaps, burns and OpenOrders closures require a separate transaction.</li>
               </ol>
             </Section>
 
@@ -632,7 +635,7 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
 
             <Section id="fees" wallet={{ label: `Transfer ${sol(EX_FEE)} SOL`, value: `→ ${short(FEE_WALLET)}` , mono: true }}>
               <p>
-                SolCleanup takes {FEE_PERCENT_LABEL} of each reviewed reward, including cashback, trading fees, creator fees
+                For standard claims, SolCleanup takes {FEE_PERCENT_LABEL} of each reviewed reward, including cashback, trading fees, creator fees
                 and farm incentives. The fee is paid in the same asset and rounded down to its smallest unit.
                 Select “View fee breakdown in Docs” during reward review to see each charge before signing. Inactive stake withdrawals are exempt.
               </p>
@@ -648,7 +651,7 @@ export function DocsView({ maxSponsored }: { maxSponsored: number }) {
               </p>
               <p>
                 Standard cleanup costs {FEE_PERCENT_LABEL} of recovered rent plus network fees. With{" "}
-                <a href="#gasless" className="text-accent-ink hover:underline">gasless cleanup</a>, you pay {GASLESS_FEE_PERCENT_LABEL} of recovered rent
+                <a href="#gasless" className="text-accent-ink hover:underline">gasless cleanup</a>, you pay {GASLESS_FEE_PERCENT_LABEL} of recovered SOL, including eligible Pump.fun rewards,
                 and SolCleanup covers the network fee. Both rates round down to the lamport. Here’s the standard calculation
                 for the {EX_COUNT} empty accounts in the example.
               </p>

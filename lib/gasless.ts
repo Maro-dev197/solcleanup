@@ -7,13 +7,17 @@ import {
   ComputeBudgetProgram, type Connection, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import {
-  clampShareBps, FEE_WALLET, LAMPORTS_PER_SIGNATURE, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
+  clampShareBps, FEE_WALLET, GASLESS_FEE_BPS, LAMPORTS_PER_SIGNATURE, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
 } from "./config";
 import type { ScannedAccount } from "./scan";
 import { gaslessQuote, mustPreserve } from "./cleanup";
 import { directAuthority, inspectSource, withdrawExcess } from "./discover/stranded";
-import { USDC } from "./discover/balances";
+import { type Balance, USDC } from "./discover/balances";
 import { computeIssue, sizeIssue, V0_PACKET_BYTES } from "./walletBudget";
+import { sol } from "./discover/transaction";
+import { rentFloor } from "./excess";
+import { accumulatorAddress, nativeCreatorVault, nativeRewardInstruction, PUMP_PROGRAM_ID, PUMP_PROGRAMS, validateAccumulator } from "./pump";
+import { vaultBalanceGuard } from "./walletClose";
 import { walletDifference } from "./walletBatch";
 
 export const MAX_SPONSORED = 8;
@@ -21,6 +25,37 @@ export const LOW_BALANCE = 2 * LAMPORTS_PER_SIGNATURE;
 export const MAX_SPONSOR_FEE = 20_000;
 const UNITS = 180_000;
 const PRICE = 10_000;
+const REWARD_COST_MULTIPLE = 3;
+const defaultCost = LOW_BALANCE + Math.ceil(UNITS * PRICE / 1e6);
+
+type NativeReward = { source: "pumpCreator" | "pump"; address: string; lamports: number };
+export type RewardSelection = { kind: "rewards"; closes: ScannedAccount[]; rewards: NativeReward[] };
+
+export function gaslessRewards(rows: { source: string; items: Balance[] }[], closes: ScannedAccount[]): RewardSelection | null {
+  if (!rows.length || rows.length + closes.length > MAX_SPONSORED || !closes.every(sponsorable)) return null;
+  const rewards: NativeReward[] = [];
+  for (const { source, items } of rows) {
+    const item = items[0];
+    if ((source !== "pumpCreator" && source !== "pump") || items.length !== 1 || !item?.account ||
+        item.mint || item.incentive || item.feeUnavailable || !item.lamports || item.lamports <= 0n ||
+        !Number.isSafeInteger(Number(item.lamports)) || rewards.some(r => r.source === source || r.address === item.account)) return null;
+    rewards.push({ source, address: item.account, lamports: Number(item.lamports) });
+  }
+  // Release rent first, then cashback, before collecting creator fees.
+  rewards.sort((a, b) => Number(a.source === "pumpCreator") - Number(b.source === "pumpCreator"));
+  return { kind: "rewards", closes, rewards };
+}
+
+// Estimate for the slider. The sponsor checks the actual fee of the signed
+// message independently, including any wallet priority fee and referral.
+export function rewardShortfall(gross: number, cost = defaultCost, referralFee = 0) {
+  const target = cost * REWARD_COST_MULTIPLE + referralFee;
+  return Math.max(0, Math.ceil(target * 10_000 / GASLESS_FEE_BPS) - gross);
+}
+
+export function rewardHint(gap: number) {
+  return `Gasless claim needs at least ${sol(gap)} more before fees. Add an eligible empty account or SOL reward, or wait for more rewards. You can also fund your wallet and claim normally.`;
+}
 const supported = (id: string) => id === TOKEN_PROGRAM_ID || id === TOKEN_2022_PROGRAM_ID;
 // The sponsor never relies on a token's symbol or a third-party price for a burn.
 const USDC_CENT = 10_000n;
@@ -86,15 +121,18 @@ async function readConfirmed<T>(read: () => Promise<T>, stale?: (result: T) => b
 }
 
 type Referral = { wallet: string; shareBps: number };
-type Source = { address: string; programId: string; lamports: number; mint: string; amount: bigint };
+type Source = { address: string; programId: string; lamports: number; mint: string; amount: bigint;
+  reward?: NativeReward["source"]; rewardReserve?: number };
 
 // Both sides construct the same allowlisted operation from their own RPC. The
 // server never takes balances, programs, fee recipients or percentages from JSON.
 export async function prepareGasless(connection: Connection, sponsor: PublicKey, owner: PublicKey,
-  addresses: string[], referral: Referral | null, review?: ScannedAccount[] | VersionedTransaction, expectedExcess?: number) {
+  addresses: string[], referral: Referral | null, review?: ScannedAccount[] | VersionedTransaction, expectedExcess?: number, rewards: NativeReward[] = []) {
   const signed = Array.isArray(review) ? undefined : review;
   const selection = Array.isArray(review) ? review : undefined;
-  if (selection) check(selection.length === addresses.length && sponsorableSelection(selection));
+  if (rewards.length) check(selection && expectedExcess === undefined);
+  if (selection) check(selection.length + rewards.length === addresses.length &&
+    (rewards.length ? selection.every(sponsorable) : sponsorableSelection(selection)));
   const treasury = new PublicKey(FEE_WALLET);
   const ref = referral && referral.wallet !== owner.toBase58() && referral.wallet !== FEE_WALLET &&
     referral.wallet !== sponsor.toBase58() ? new PublicKey(referral.wallet) : null;
@@ -123,9 +161,31 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     recovery = item;
   }
   const reserve = recovery?.reserve;
-  const rows: Source[] = sources.map((source, i) => {
+  // Only deterministic wallet PDAs qualify. Never take a program, instruction,
+  // vault recipient or reward amount from the submit request.
+  const creator = nativeCreatorVault(owner);
+  const cashback = accumulatorAddress(owner, PUMP_PROGRAM_ID);
+  const rows: Source[] = await Promise.all(sources.map(async (source, i): Promise<Source> => {
     const info = states[i + 3];
-    check(info && supported(info.owner.toBase58()) && !info.executable && info.lamports > 0);
+    check(info && !info.executable && Number.isSafeInteger(info.lamports) && info.lamports > 0);
+    const reward = source.equals(creator) ? "pumpCreator" : source.equals(cashback) ? "pump" : null;
+    if (reward) {
+      check(!recovery && (signed || selection));
+      const programId = info.owner.toBase58();
+      if (reward === "pumpCreator") check(info.owner.equals(SystemProgram.programId) && !info.data.length);
+      else check(!validateAccumulator(Buffer.from(info.data), programId, owner, PUMP_PROGRAMS[0]!));
+      const rewardReserve = reward === "pumpCreator" ? minimum : await rentFloor(connection, info.data.length);
+      const lamports = info.lamports - rewardReserve;
+      const address = source.toBase58();
+      check(lamports > 0);
+      if (selection) {
+        const item = rewards[i - selection.length];
+        check(item && item.address === address && item.source === reward && item.lamports === lamports,
+          "The Pump.fun reward changed. Rescan to review the new amount.");
+      }
+      return { address, programId, lamports, mint: WSOL_MINT, amount: 0n, reward, rewardReserve };
+    }
+    check(supported(info.owner.toBase58()));
     if (recovery) return { address: recovery.address, programId: recovery.program,
       lamports: recovery.excess, mint: recovery.mint ?? recovery.address, amount: 0n };
     const account = unpackAccount(source, info, info.owner);
@@ -140,22 +200,34 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     // For submission the owner's signed message binds the exact burn instead.
     if (selection) {
       const selected = selection[i]!;
-      check(selected.address === source.toBase58() && selected.programId === programId && selected.mint === mint &&
+      check(selected && selected.address === source.toBase58() && selected.programId === programId && selected.mint === mint &&
         selected.lamports === info.lamports && selected.amountRaw === account.amount.toString() &&
         selected.burn === (account.amount > 0n));
     } else if (!signed) check(account.amount === 0n);
     return { address: source.toBase58(), programId, lamports: info.lamports, mint, amount: account.amount };
-  });
+  }));
+  const hasRewards = rows.some(a => a.reward);
   const burnRaw = rows.reduce((total, row) => total + row.amount, 0n);
+  check(!hasRewards || burnRaw === 0n);
   check(burnRaw < USDC_CENT, "Select less than 0.01 USDC in total for gasless cleanup.");
   const gross = rows.reduce((n, a) => n + a.lamports, 0);
   check(Number.isSafeInteger(gross * 10_000));
   const { fee, net } = gaslessQuote(gross);
   const balance = wallet?.lamports ?? 0;
-  check(balance + net >= minimum, reserve !== undefined
-    ? "This recovery alone is below the minimum wallet balance. Add SOL or recover more rent first."
-    : "Select more empty accounts to meet Solana’s minimum wallet balance.");
-  const share = ref && referral ? Math.floor(fee * clampShareBps(referral.shareBps) / 10_000) : 0;
+  if (hasRewards && !signed) {
+    const gap = rewardShortfall(gross);
+    if (gap) throw new GaslessError(rewardHint(gap));
+  }
+  if (balance + net < minimum) {
+    if (hasRewards) throw new GaslessError(
+      `Your wallet would be ${sol(minimum - balance - net)} below Solana’s minimum balance. Add an eligible empty account or wait for more rewards.`);
+    throw new GaslessError(reserve !== undefined
+      ? "This recovery alone is below the minimum wallet balance. Add SOL or recover more rent first."
+      : "Select more empty accounts to meet Solana’s minimum wallet balance.");
+  }
+  // Referrals share the rent fee only, never the reward portion.
+  const shareable = hasRewards ? gaslessQuote(rows.reduce((n, a) => n + (a.reward ? 0 : a.lamports), 0)).fee : fee;
+  const share = ref && referral ? Math.floor(shareable * clampShareBps(referral.shareBps) / 10_000) : 0;
   const referralFee = ref && (states.at(-1) || share >= minimum) ? share : 0;
   const instructions = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: UNITS }),
@@ -163,6 +235,8 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
     ...rows.flatMap((a, i) => {
       const source = sources[i]!;
       if (reserve !== undefined) return [withdrawExcess(source, owner, new PublicKey(a.programId))];
+      if (a.reward) return [vaultBalanceGuard(source, BigInt(a.lamports + a.rewardReserve!)),
+        nativeRewardInstruction(owner, a.reward)];
       const close = createCloseAccountInstruction(source, owner, owner, [], new PublicKey(a.programId));
       if (!a.amount) return [close];
       return [createBurnCheckedInstruction(source, new PublicKey(USDC), owner, a.amount, USDC_DECIMALS), close];
@@ -177,7 +251,7 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
   const message = new TransactionMessage({ payerKey: sponsor, recentBlockhash, instructions }).compileToV0Message();
   const tx = signed ?? new VersionedTransaction(message);
   if (signed) verifyGaslessMessage(Buffer.from(message.serialize()), signed);
-  else check(!sizeIssue(tx, rows.length), "Select fewer empty accounts to leave room for wallet checks.");
+  else check(!sizeIssue(tx, rows.length), "Select fewer items to leave room for wallet checks.");
 
   const simulate = () => Promise.all([
     connection.getFeeForMessage(tx.message, "confirmed"),
@@ -191,10 +265,21 @@ export async function prepareGasless(connection: Connection, sponsor: PublicKey,
   check(sim.err !== "BlockhashNotFound", "The network could not verify this blockhash. Review again for a fresh one.");
   check(cost !== null && cost >= LOW_BALANCE && cost <= MAX_SPONSOR_FEE && cost <= fee - referralFee,
     "Network fee unavailable or too high. Try reviewing again.");
+  if (hasRewards) {
+    const gap = rewardShortfall(gross, cost, referralFee);
+    if (gap) throw new GaslessError(rewardHint(gap));
+  }
   const after = sim.accounts;
+  if (hasRewards && sim.logs?.some(line => line.includes("Creator account does not have enough rent-exemption lamports"))) {
+    throw new GaslessError("Pump.fun could not pay this wallet. Select an eligible empty account with the reward or fund your wallet first.");
+  }
   check(!sim.err && after && after.length === keys.length && after[0]?.lamports === balance + net &&
     after[1]?.lamports === payer.lamports - cost && after[2]?.lamports === service.lamports + fee - referralFee &&
-    (reserve === undefined ? sources.every((_, i) => after[i + 3] === null || after[i + 3]?.lamports === 0) :
+    (reserve === undefined ? rows.every((row, i) => {
+      const post = after[i + 3];
+      if (!row.reward) return post === null || post?.lamports === 0;
+      return !!post && post.lamports === row.rewardReserve && post.owner === row.programId;
+    }) :
       after[3]?.lamports === reserve && after[3].owner === sourceInfo?.owner.toBase58() &&
       after[3].data[1] === "base64" && after[3].data[0] === sourceInfo.data.toString("base64")) &&
     (!referralFee || after.at(-1)?.lamports === (states.at(-1)?.lamports ?? 0) + referralFee) &&

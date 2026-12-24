@@ -8,7 +8,7 @@ export const FEE_WALLET = "HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp";
 
 /** Service fee on recovered rent, standalone excess SOL and protocol rewards. */
 export const FEE_BPS = 350;
-/** Replaces the standard rent fee when SolCleanup sponsors the network fee. */
+/** Replaces the standard fee when SolCleanup sponsors the network fee. */
 export const GASLESS_FEE_BPS = 500;
 export const GASLESS_FEE_PERCENT_LABEL = `${GASLESS_FEE_BPS / 100}%`;
 

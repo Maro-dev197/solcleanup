@@ -1,6 +1,6 @@
 import { type Connection, PublicKey, SystemProgram } from "@solana/web3.js";
 import { ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID, unpackAccount } from "@solana/spl-token";
-import { PUMP_PROGRAM_ID, PUMP_AMM_PROGRAM_ID } from "../pump";
+import { nativeCreatorVault, nativeRewardInstruction, PUMP_PROGRAM_ID, PUMP_AMM_PROGRAM_ID } from "../pump";
 import { WSOL_MINT } from "../config";
 import { shortAddress } from "../format";
 import { type Balance, type Result, tokenBalances, USDC } from "./balances";
@@ -17,7 +17,7 @@ const labels = { pumpCreator: "Pump.fun creator fees", swapCreator: "PumpSwap cr
 // Direct creator vaults only. Shared-fee vaults require separate shareholder proofs.
 // pump-fun/pump-public-docs/idl and raydium-sdk-V2/src/raydium/launchpad/{pda,instrument}.ts
 export function creatorVaults(owner: PublicKey) {
-  const creator = pda(pump, "creator-vault", owner);
+  const creator = nativeCreatorVault(owner);
   const authority = pda(swap, "creator_vault", owner);
   const launchAuthority = pda(launchLab, "creator_fee_vault_auth_seed");
   const quotes = [new PublicKey(WSOL_MINT), new PublicKey(USDC)];
@@ -77,7 +77,7 @@ export async function creatorClaim(connection: Connection, owner: PublicKey, sou
   if (!mint) {
     requireCheck(source === "pumpCreator" && item.lamports && item.lamports > 0n);
     return { title, details, minimumGain: item.lamports, recheck, pumpCreator: { vault: address, gross: item.lamports },
-      instructions: [instruction(pump, "1416567bc61cdb84", [rw(owner), rw(address), system, ...events(pump)])] };
+      instructions: [nativeRewardInstruction(owner, source)] };
   }
   requireCheck(item.raw && item.raw > 0n);
   const action = await payout(connection, owner, title, [mint], recheck, (dest) => {

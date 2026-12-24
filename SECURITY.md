@@ -31,9 +31,12 @@ programs directly to their maintainers.
   imply that a token has no value.
 - **Gasless cleanup** uses a dedicated server key to pay network fees.
   The server verifies the owner's signature, reconstructs eligible
-  closes and withdrawals from chain data and checks simulated balance changes before
+  closes, native Pump.fun claims and withdrawals from chain data and checks simulated balance changes before
   reserving budget, co-signing and submitting. Eligible closes include empty accounts and
   explicitly reviewed USDC burns below 0.01 USDC total.
+  Sponsored Pump.fun claims use only wallet-derived SOL creator and cashback accounts,
+  guard balances before collection and verify the remaining reserves in simulation.
+  They can include empty closes but no burns. The retained fee must cover three times the network cost.
   A separate excess withdrawal requires a single directly controlled source,
   unchanged account data and the exact rent minimum after simulation.
   The server checks the SPL program, mint and exact raw balance for each
@@ -49,7 +52,7 @@ Rent returns to the connected wallet. Claims may pay SOL or tokens to
 wallet-owned accounts. Optional swaps use a temporary trading account.
 Service fees can be paid in SOL or in the reward asset. A referral may
 receive a share of the rent fee without increasing the total charged.
-The gasless rate replaces the standard rent rate.
+The gasless rate replaces the standard rate for sponsored actions.
 
 Review the [fee schedule](https://solcleanup.xyz/docs#fees) and
 [safety information](https://solcleanup.xyz/safety#fees) before signing.

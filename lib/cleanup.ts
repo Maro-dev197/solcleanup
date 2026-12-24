@@ -4,7 +4,7 @@ import { LST_MINTS, LP_NAME_PATTERNS } from "./protected";
 import type { ScannedAccount } from "./scan";
 import { FEE_BPS, GASLESS_FEE_BPS, GROUP_SWAP_MIN_USD, SWAP_BPS, SWAP_MIN_USD, WSOL_MINT } from "./config";
 
-/** Apply the sponsored rate once to the combined rent, rounded down to lamports. */
+/** Apply the sponsored rate once to the combined SOL proceeds, rounded down to lamports. */
 export function gaslessQuote(gross: number) {
   if (!Number.isSafeInteger(gross) || gross < 0) throw new Error("Invalid rent amount");
   const fee = Number(BigInt(gross) * BigInt(GASLESS_FEE_BPS) / 10_000n);

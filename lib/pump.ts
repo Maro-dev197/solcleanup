@@ -174,18 +174,26 @@ export async function recheckPumpRewards(connection: Connection, owner: PublicKe
   return problems;
 }
 
+export const nativeCreatorVault = (owner: PublicKey) =>
+  PublicKey.findProgramAddressSync([Buffer.from("creator-vault"), owner.toBuffer()], new PublicKey(PUMP_PROGRAM_ID))[0];
+
 export function nativeCashbackInstruction(owner: PublicKey) {
+  return nativeRewardInstruction(owner, "pump");
+}
+
+export function nativeRewardInstruction(owner: PublicKey, source: "pump" | "pumpCreator") {
+  const creator = source === "pumpCreator";
   const programId = new PublicKey(PUMP_PROGRAM_ID);
   return new TransactionInstruction({
     programId,
     keys: [
       { pubkey: owner, isSigner: false, isWritable: true },
-      { pubkey: accumulatorAddress(owner, PUMP_PROGRAM_ID), isSigner: false, isWritable: true },
+      { pubkey: creator ? nativeCreatorVault(owner) : accumulatorAddress(owner, PUMP_PROGRAM_ID), isSigner: false, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
       { pubkey: eventAuthority(PUMP_PROGRAM_ID), isSigner: false, isWritable: false },
       { pubkey: programId, isSigner: false, isWritable: false },
     ],
-    data: Buffer.from("253a237ebe35e4c5", "hex"),
+    data: Buffer.from(creator ? "1416567bc61cdb84" : "253a237ebe35e4c5", "hex"),
   });
 }
 

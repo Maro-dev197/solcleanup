@@ -66,8 +66,8 @@ function StatCard({ icon: Icon, label, children, foot, hero = false }: { icon: L
 }
 import { ScanProgress } from "./ScanProgress";
 import { AccountTable, type Sort, type SortKey } from "./AccountTable";
-import { GaslessReview } from "./GaslessReview";
-import { LOW_BALANCE, MAX_SPONSORED, sponsorable, sponsorableSelection } from "@/lib/gasless";
+import { type GaslessSelection, GaslessReview } from "./GaslessReview";
+import { gaslessRewards, rewardHint, rewardShortfall, LOW_BALANCE, MAX_SPONSORED, sponsorable, sponsorableSelection } from "@/lib/gasless";
 import { claimMethods } from "@/lib/walletBatch";
 import { CloseFlow } from "./CloseFlow";
 import { ClaimResultView, ResultView } from "./ResultView";
@@ -165,7 +165,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const [page, setPage] = useState(0);
   const [sponsor, setSponsor] = useState<PublicKey | null>(null);
   const [checkingSponsor, setCheckingSponsor] = useState(false);
-  const [gasless, setGasless] = useState<ScannedAccount[] | Recovery | null>(null);
+  const [gasless, setGasless] = useState<GaslessSelection | null>(null);
   const [balance, setBalance] = useState<number | null>(null);
 
   const result = scanState.status === "done" ? scanState.result : null;
@@ -283,21 +283,28 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
   const eligibleEmpty = offerGasless ? accounts.filter(sponsorable).sort((a, b) => b.lamports - a.lamports).slice(0, MAX_SPONSORED) : [];
   // Keep the standalone Refundable rent amount in sync with its actual batch.
   const rent = rentResult(offerGasless ? eligibleEmpty : accounts.filter(a => !a.pump?.cashbackLamports));
-  const gaslessReady = offerGasless && !chosen.length && !swaps.length && !skipped.length && (!!recovery || sponsorableSelection(selectedAccounts));
+  const sponsorClaims = offerGasless ? claims.filter(row => gaslessRewards([row], [])) : [];
+  const rewardPlan = offerGasless && !recovery && !swaps.length && !skipped.length ? gaslessRewards(chosen, selectedAccounts) : null;
+  const gaslessReady = !!rewardPlan || (offerGasless && !chosen.length && !swaps.length && !skipped.length &&
+    (!!recovery || sponsorableSelection(selectedAccounts)));
+  const sponsoredGross = recovery?.excess ?? (selection.reclaimableLamports +
+    (rewardPlan?.rewards.reduce((sum, r) => sum + r.lamports, 0) ?? 0));
+  const gap = rewardPlan ? rewardShortfall(sponsoredGross) : 0;
   const hasUsdcDust = offerGasless && accounts.some(a => a.burn && sponsorableSelection([a]));
-  const estimatedSol = gaslessReady ? gaslessQuote(recovery?.excess ?? selection.reclaimableLamports).net
+  const estimatedSol = gaslessReady ? gaslessQuote(sponsoredGross).net
     : recovery ? Math.max(0, Number(recoveryQuote(recovery.excess).net) - LAMPORTS_PER_SIGNATURE)
     : demo ? demo.estimate(closes, swaps, chosen) : Math.max(0, selection.netLamports + nativeRewards + (swapEstimate ?? 0) - minNetworkFee);
   const hasActions = recoveries.length > 0 || hasTableActions(accounts, claims);
   const hasSelection = !!recovery || selection.closable + chosen.length > 0;
   const slideLabel = !hasSelection ? "Select accounts to claim"
+    : rewardPlan ? gap ? "Slide to check eligibility" : "Slide to review gasless claim"
     : gaslessReady ? "Slide to review gasless cleanup"
     : recovery ? "Slide to review recovery"
     : demo ? `Slide to claim ${formatSol(estimatedSol)} SOL`
     : selection.burns || chosen.length || (swapCount && closes.length) ? "Slide to review selection"
     : swapCount ? `Slide to review ${plural(swapCount, "swap")}`
     : `Slide to claim ${formatSol(estimatedSol)} SOL`;
-  const rewardsOnly = !demo && chosen.length > 0 && selection.closable === 0;
+  const rewardsOnly = !demo && !rewardPlan && chosen.length > 0 && selection.closable === 0;
   const separateAmounts = rewardsOnly ? chosenAmounts : tokenRewards;
   const chosenValue = rewardUsd(chosenItems, prices);
   const recoveryBlocked = canSign && (balance === null || (balance < LOW_BALANCE && !offerGasless));
@@ -307,8 +314,8 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     : balance === null ? "Couldn’t check your SOL balance. Rescan to try again."
     : !sponsor ? "Gasless cleanup unavailable. Rescan or add SOL for network fees."
     : !offerGasless ? "Gasless cleanup requires a wallet that supports signing before submission."
-    : selectedAccounts.length > MAX_SPONSORED ? `Select up to ${MAX_SPONSORED} accounts for gasless cleanup.`
-    : "For gasless cleanup, select one stranded SOL source, eligible empty accounts or less than 0.01 USDC in total. Other actions require SOL.";
+    : selectedAccounts.length + chosen.length > MAX_SPONSORED ? `Select up to ${MAX_SPONSORED} accounts for gasless cleanup.`
+    : "Select Pump.fun SOL rewards with eligible empty accounts, one stranded SOL source separately, or less than 0.01 USDC with empty accounts. Other actions require SOL.";
 
   const toggle = useCallback((address: string) => {
     setSelected(prev => toggleSelection(prev, address));
@@ -343,7 +350,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     if (recovery) return demo ? demo.onRecovery(recovery) : reviewRecovery(recovery);
     if (demo) return demo.onSlide(closes, swaps, chosen);
     if (!canSign) return;
-    if (gaslessReady) return setGasless(selectedAccounts);
+    if (gaslessReady) return setGasless(rewardPlan ?? selectedAccounts);
     if (!chosen.length && !swaps.length) return void close.prepare(closes);
     const jobs = [...selectedJobs(connection, publicKey, result, chosen, closes, true),
       ...swapJobs(connection, publicKey, swaps, result.solPriceUsd)];
@@ -359,6 +366,10 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
     if (source === "rent" && offerGasless) {
       if (eligibleEmpty.length) setGasless(eligibleEmpty);
       return;
+    }
+    if (offerGasless) {
+      const reward = gaslessRewards([{ source, items }], []);
+      if (reward) return setGasless(reward);
     }
     const jobs = rewardJobs(connection, publicKey, source, items, { ...result, accounts });
     if (jobs.length) setReview({ jobs });
@@ -448,18 +459,18 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
               <StatCard
                 hero
                 icon={Wallet}
-                label={rewardsOnly ? "Net rewards" : swapCount || chosen.length || (recovery && !gaslessReady) ? "Estimated SOL return" : "You'll receive"}
+                label={gap ? "Below gasless minimum" : rewardsOnly ? "Net rewards" : swapCount || chosen.length || (recovery && !gaslessReady) ? "Estimated SOL return" : "You'll receive"}
                 foot={demo && chosen.length && !selection.closable ? "Simulated rewards" : rewardsOnly ? (chosenValue !== null ? `≈ ${formatUsd(chosenValue)} before network fees` : "Before network fees and account deposits") :
                   <>
                     {result.solPriceUsd ? `≈ ${formatUsd((estimatedSol / 1e9) * result.solPriceUsd)}` : ""}
-                    {chosen.length > 0 && <span className="mt-1 block text-14 text-accent-ink [overflow-wrap:anywhere]">{nativeRewards > 0 && "Includes " + sol(nativeRewards) + " in rewards"}{tokenRewards.length > 0 && " + " + tokenRewards.join(" + ")}</span>}
+                    {chosen.length > 0 && !rewardPlan && <span className="mt-1 block text-14 text-accent-ink [overflow-wrap:anywhere]">{nativeRewards > 0 && "Includes " + sol(nativeRewards) + " in rewards"}{tokenRewards.length > 0 && " + " + tokenRewards.join(" + ")}</span>}
                   </>
                 }
               >
                 {rewardsOnly ? (
                   <p className="font-mono text-20 leading-snug text-accent-ink [overflow-wrap:anywhere]">{chosenAmounts.join(" + ")}</p>
-                ) : <p className="font-mono text-48 leading-none text-accent-ink">
-                  <AnimatedNumber value={estimatedSol} format={fmtSol} />
+                ) : <p className={`font-mono leading-none text-accent-ink ${rewardPlan ? "text-[24px]" : "text-48"}`}>
+                  <AnimatedNumber value={estimatedSol} format={rewardPlan ? fmtRecovery : fmtSol} />
                   <span className="ml-2 text-16 text-accent-dim">SOL</span>
                 </p>}
               </StatCard>
@@ -494,13 +505,23 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
             </StatCard>
           </section>
 
-          {(eligibleEmpty.length > 0 || hasUsdcDust || (offerGasless && recoveries.length > 0)) && (
+          {(sponsorClaims.length > 0 || eligibleEmpty.length > 0 || hasUsdcDust || (offerGasless && recoveries.length > 0)) && (
             <section aria-label="Gasless cleanup" className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-accent/30 bg-raised p-5">
               <div className="min-w-0 flex-1 basis-64">
                 <h2 className="text-16 font-medium text-hi">Gasless cleanup</h2>
-                <p className="mt-1 text-14 text-mid">SolCleanup pays the network fee for up to {MAX_SPONSORED} eligible accounts.
+                <p className="mt-1 text-14 text-mid">SolCleanup pays the network fee for up to {MAX_SPONSORED} eligible items.
+                  {sponsorClaims.length > 0 && " You can combine Pump.fun SOL rewards with empty token accounts."}{" "}
                   The service fee comes out of recovered SOL. {recoveries.length > 0 && "You can recover stranded SOL separately and keep your tokens."} {hasUsdcDust && "You can also select USDC below 0.01 in total. You must confirm the permanent burn before closing."}</p>
               </div>
+              {(!gaslessReady || gap > 0) && sponsorClaims.length > 0 && (!rewardPlan || eligibleEmpty.length > 0) && (
+                <Button disabled={busy} onClick={() => {
+                  setSelected(new Set([...sponsorClaims.map(r => r.id),
+                    ...eligibleEmpty.slice(0, MAX_SPONSORED - sponsorClaims.length).map(a => a.address)]));
+                  setFilter("ready");
+                  setPage(0);
+                  setPanel(null);
+                }}>Select SOL rewards{eligibleEmpty.length > 0 && " + empty accounts"}</Button>
+              )}
               {!gaslessReady && eligibleEmpty.length > 0 && <Button disabled={busy} onClick={() => {
                 setSelected(new Set(eligibleEmpty.map(a => a.address)));
                 setFilter("empty");
@@ -546,7 +567,7 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                 {chosen.length > 0 && (canSign || demo) && <Button variant="primary" disabled={busy || insufficientSol || overLimit}
                   onClick={reviewSelected}>Review selection</Button>}
               </div>
-              <Rewards results={{ ...rewards, rent }} pumpRent={pumpRent} prices={prices} canReview={canSign || !!demo} review={reviewRewards} />
+              <Rewards results={{ ...rewards, rent }} pumpRent={pumpRent} prices={prices} canReview={!checkingSponsor && (canSign || !!demo)} review={reviewRewards} />
             </div>
             <div id="wallet-sweep" hidden={panel !== "sweep"} className="border-t border-line px-5 sm:px-6">
               <Sweep scan={{ ...result, accounts }} canReview={canSign || !!demo} status=""
@@ -692,20 +713,21 @@ export function Dashboard({ owner: ownerKey, readOnly = false, demo }: {
                 {overLimit && <p className="text-12 text-warn">Select up to {SWAP_LIMIT} swaps at a time.</p>}
                 {swapCount > 0 && swapEstimate === null && !demo && <p className="text-12 text-warn">Swap proceeds will appear at review.</p>}
                 {separateAmounts.length > 0 && <p className="truncate font-mono text-14 text-accent-ink" title={separateAmounts.join(" + ")}>{separateAmounts.join(" + ")}</p>}
-                {!rewardsOnly && <p className="flex items-baseline gap-2">
-                  <span className="text-14 text-mid">{swapCount || chosen.length || (recovery && !gaslessReady) ? "Estimated return" : "You get"}</span>
+                {!rewardsOnly && <p className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="text-14 text-mid">{gap ? "Below gasless minimum" : swapCount || chosen.length || (recovery && !gaslessReady) ? "Estimated return" : "You get"}</span>
                   <span className="font-mono text-20 text-accent-ink tnum">
-                    <AnimatedNumber value={estimatedSol} format={recovery ? fmtRecovery : fmtSol} />
+                    <AnimatedNumber value={estimatedSol} format={recovery || rewardPlan ? fmtRecovery : fmtSol} />
                   </span>
                   <span className="text-14 text-accent-dim">SOL</span>
                 </p>}
                 <p className="mt-0.5 text-12 text-meta tnum">
-                  {recovery ? "Stranded SOL · No burn" : rewardsOnly ? plural(chosen.length, "claim") : `${chosen.length ? plural(chosen.length, "claim") + " · " : ""}${plural(selection.closable, "account")}`}
+                  {recovery ? "Stranded SOL · No burn" : chosen.length && !selection.closable ? plural(chosen.length, "claim") : `${chosen.length ? plural(chosen.length, "claim") + " · " : ""}${plural(selection.closable, "account")}`}
                   {swapCount > 0 && <span className="text-accent-ink"> · {plural(swapCount, "swap")} to review</span>}
                   {selection.burns > 0 && <span className="text-warn"> · burns {selection.burns} {selection.burns === 1 ? "token" : "tokens"}</span>}
-                  {gaslessReady && <span className="text-accent-ink"> · network fee covered</span>}
+                  {gaslessReady && !gap && <span className="text-accent-ink"> · network fee covered</span>}
                   {demo ? " · Demo" : readOnly && " · read-only preview"}
                 </p>
+                {gap > 0 && <p className="mt-1 text-12 text-warn">{rewardHint(gap)}</p>}
                 {insufficientSol && canSign && <p className="mt-1 text-12 text-warn">{gaslessHint}</p>}
                 {!demo && !readOnly && selection.feeLamports > 0 && !selection.burns && !swapCount && !chosen.length && !gaslessReady && (
                   <p className="mt-1 text-12 text-mid">

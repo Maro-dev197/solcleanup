@@ -15,19 +15,22 @@ import { units } from "@/lib/discover/balances";
 import type { ClaimReceipt } from "@/lib/discover/receipts";
 import { isUserRejection } from "@/lib/errors";
 import { plural, shortAddress } from "@/lib/format";
-import { check, GaslessError, prepareGasless, verifyGaslessMessage, verifyPartial } from "@/lib/gasless";
+import { type RewardSelection, check, GaslessError, prepareGasless, verifyGaslessMessage, verifyPartial } from "@/lib/gasless";
 import { rememberActivity } from "@/lib/portfolioSession";
 import { reportReferredClaims, resolveReferrer, storedReferralCode } from "@/lib/referral";
 import type { ScannedAccount } from "@/lib/scan";
 import { claimMethods } from "@/lib/walletBatch";
 
-type GaslessSelection = ScannedAccount[] | Recovery;
+export type GaslessSelection = ScannedAccount[] | Recovery | RewardSelection;
 
 async function preview(connection: Connection, sponsor: PublicKey, owner: PublicKey, selection: GaslessSelection) {
-  const code = storedReferralCode();
+  const code = !Array.isArray(selection) && selection.kind === "rewards" && !selection.closes.length ? null : storedReferralCode();
   const referral = code ? await resolveReferrer(code) : null;
   const plan = Array.isArray(selection)
     ? await prepareGasless(connection, sponsor, owner, selection.map(a => a.address), referral, selection)
+    : selection.kind === "rewards"
+    ? await prepareGasless(connection, sponsor, owner, [...selection.closes, ...selection.rewards].map(a => a.address),
+      referral, selection.closes, undefined, selection.rewards)
     : await prepareGasless(connection, sponsor, owner, [selection.address], referral, undefined, selection.excess);
   return { ...plan, code: referral ? code : null };
 }
@@ -51,7 +54,9 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
   const { connection } = useConnection();
   const wallet = useWallet();
   const { signTransaction, signAllTransactions } = claimMethods(wallet.wallet?.adapter, wallet);
-  const recovery = Array.isArray(selection) ? null : selection;
+  const recovery = Array.isArray(selection) || selection.kind === "rewards" ? null : selection;
+  const rewards = !Array.isArray(selection) && selection.kind === "rewards" ? selection : null;
+  const closes = Array.isArray(selection) ? selection : rewards?.closes ?? [];
   const [plan, setPlan] = useState<Awaited<ReturnType<typeof preview>>>();
   const [error, setError] = useState("");
   const [phase, setPhase] = useState("");
@@ -102,8 +107,8 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
       await waitForConfirmation(connection, data.signature);
       rememberActivity(owner.toBase58(), data.signature);
       if (plan.code && plan.referralFee) reportReferredClaims([data.signature], plan.code);
-      if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: recovery ? "Stranded SOL recovered" : "Gasless cleanup",
-        accounts: recovery ? 0 : plan.rows.length, netLamports: plan.net, estimated: true, tokenPayout: false });
+      if (active.current) onComplete({ ok: true, signature: data.signature, index: 0, title: recovery ? "Stranded SOL recovered" : rewards ? "Pump.fun rewards" : "Gasless cleanup",
+        accounts: closes.length, netLamports: plan.net, estimated: true, tokenPayout: false });
     } catch (e) {
       setPhase("");
       setError(e instanceof GaslessError ? e.message : sent ? "Check your wallet history before retrying. Confirmation is unavailable." :
@@ -112,11 +117,14 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
   }
 
   const burning = !!plan?.burnRaw;
-  return <ReviewScreen open title={recovery ? "Gasless recovery · Stranded SOL" : burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
-    description={shortAddress(owner.toBase58()) + " · " + plural(Array.isArray(selection) ? selection.length : 1, "account")}
-    dismissible={!phase} onClose={() => onClose(!!error)}
+  const returnToSelection = rewards && error && !plan;
+  const description = rewards ? plural(rewards.rewards.length, "reward") +
+    (closes.length ? " · " + plural(closes.length, "empty account") : "") : plural(recovery ? 1 : closes.length, "account");
+  return <ReviewScreen open title={rewards ? "Gasless claim · Pump.fun" : recovery ? "Gasless recovery · Stranded SOL" : burning ? "Gasless cleanup · Burn USDC?" : "Gasless cleanup"}
+    description={shortAddress(owner.toBase58()) + " · " + description}
+    dismissible={!phase} onClose={() => onClose(!!error && !returnToSelection)}
     actions={!phase && <>
-      <Button variant="ghost" onClick={() => onClose(!!error)}>{error ? "Rescan" : "Cancel"}</Button>
+      <Button variant="ghost" onClick={() => onClose(!!error && !returnToSelection)}>{returnToSelection ? "Back to selection" : error ? "Rescan" : "Cancel"}</Button>
       {!error && <Button variant={burning ? "danger" : "primary"} disabled={!plan || (burning && !acceptedBurn)}
         onClick={approve}>{burning ? "Review burn in wallet" : "Confirm in wallet"}</Button>}
     </>}>
@@ -128,6 +136,8 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
       <div className={`${styles.details} space-y-4 text-14`}>
         <p className="text-mid">{recovery
           ? "Recover the SOL above the rent minimum. Your tokens stay in the account."
+          : rewards
+          ? "Claim SOL from Pump.fun into your wallet." + (closes.length ? " The selected empty token accounts will also close." : " No accounts will close.")
           : burning
           ? "The selected USDC will be permanently destroyed before closing the accounts. You receive SOL from the account deposits only."
           : "Only empty accounts will close. No tokens will be burned or swapped."} SolCleanup pays the network fee.</p>
@@ -136,15 +146,16 @@ export function GaslessReview({ owner, sponsor, selection, onClose, onComplete }
             <span className="break-words">{a.amount > 0n ? <strong className="text-warn">
               <Flame size={16} aria-hidden className={`${styles.flame} mr-1 inline-block align-text-bottom`} />
               Burn {units(a.amount, 6)} USDC</strong> :
-              Array.isArray(selection) ? selection[i]?.symbol || shortAddress(a.mint) : selection.kind} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
+              a.reward === "pumpCreator" ? "Pump.fun creator fees" : a.reward === "pump" ? "Pump.fun cashback" :
+              recovery?.kind ?? (closes[i]?.symbol || shortAddress(a.mint))} <span className="text-meta" title={a.address}>{shortAddress(a.address)}</span></span>
             {!recovery && <span className="font-mono text-12">{sol(a.lamports)}</span>}
           </li>)}</ul>
         <dl className="grid grid-cols-[1fr_auto] gap-2 text-mid [&_dd]:text-right [&_dd]:font-mono">
           {plan.reserve !== undefined && <><dt>Rent left in account</dt><dd>{sol(plan.reserve)}</dd></>}
-          <dt>{recovery ? "Stranded SOL" : "Rent recovered"}</dt><dd>{sol(plan.gross)}</dd>
+          <dt>{recovery ? "Stranded SOL" : rewards ? "Total before fees" : "Rent recovered"}</dt><dd>{sol(plan.gross)}</dd>
           <dt>Your network fee</dt><dd>0 SOL</dd>
         </dl>
-        <ServiceFeeNotice rows={[[(recovery ? "Gasless recovery · " : "Gasless cleanup · ") + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
+        <ServiceFeeNotice rows={[[(recovery ? "Gasless recovery · " : rewards ? "Gasless claim · " : "Gasless cleanup · ") + GASLESS_FEE_PERCENT_LABEL, sol(plan.fee)]]} />
         {burning && <label className={`${styles.consent} flex cursor-pointer items-start gap-3 rounded-xl border border-warn/40 p-3 text-warn`}>
           <input type="checkbox" className="mt-0.5 size-4 shrink-0" checked={acceptedBurn}
             onChange={e => setAcceptedBurn(e.target.checked)} />

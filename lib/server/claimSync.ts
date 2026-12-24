@@ -77,7 +77,9 @@ export function toRow(signature: string, slot: number, tx: ParsedTransactionWith
       if ("parsed" in ix && (ix.parsed as { type?: string })?.type === "closeAccount") accounts += 1;
     } else if (OTHER_CLEANUP.has(program) || ("data" in ix && cleanupProgram(program, ix.data))) {
       cleanup = true;
-      accounts += 1;
+      // Pump reward withdrawals keep the vault and accumulator open.
+      if ((program !== PUMP_PROGRAM_ID && program !== PUMP_AMM_PROGRAM_ID) ||
+          ("data" in ix && ix.data === "ihFZiQrP7CM")) accounts += 1;
     } else if ("parsed" in ix && ix.program === "system") {
       const p = ix.parsed as { type?: string; info?: { source?: string; destination?: string; lamports?: number } };
       if (p.type !== "transfer" || typeof p.info?.lamports !== "number" || p.info.source !== claimer) continue;

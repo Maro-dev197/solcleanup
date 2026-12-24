@@ -4,7 +4,8 @@ import bs58 from "bs58";
 import { ed25519 } from "@noble/curves/ed25519";
 import { type Connection, Keypair, type ParsedTransactionWithMeta, PublicKey, SystemProgram, VersionedTransaction } from "@solana/web3.js";
 import { FEE_WALLET, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT } from "../lib/config";
-import { MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
+import { nativeRewardInstruction, PUMP_PROGRAM_ID } from "../lib/pump";
+import { gaslessRewards, rewardShortfall, MAX_SPONSORED, prepareGasless, sponsorable, sponsorableSelection } from "../lib/gasless";
 import { USDC } from "../lib/discover/balances";
 import { defaultSelection, bulkEligible, recoveryRows, toggleSelection } from "../lib/discover/selection";
 import { feeFor, type ScannedAccount } from "../lib/scan";
@@ -364,6 +365,114 @@ test("portfolio, receipts and admin attribute sponsored rent to the owner", () =
   assert.equal(confirmedChange(tx, owner, "sig"), f.net);
   assert.equal(readClaim(owner, "sig", tx)?.receivedLamports, f.net);
   assert.equal(toRow("sig", 1, tx).wallet, owner);
+  for (const source of ["pumpCreator", "pump"] as const) {
+    const ix = nativeRewardInstruction(f.owner.publicKey, source);
+    tx.transaction.message.instructions[0] = { programId: ix.programId,
+      accounts: ix.keys.map(k => k.pubkey), data: bs58.encode(ix.data) };
+    assert.equal(confirmedChange(tx, owner, "sig"), f.net);
+    assert.equal(readClaim(owner, "sig", tx)?.receivedLamports, f.net);
+    assert.equal(toRow("sig", 1, tx).wallet, owner);
+    assert.equal(toRow("sig", 1, tx).accounts, 0);
+  }
+});
+
+function rewardFixture(amount: number, source: "pumpCreator" | "pump" = "pumpCreator", empty = false) {
+  const f = usdcFixture();
+  const owner = f.owner.publicKey;
+  const ix = nativeRewardInstruction(owner, source);
+  const address = ix.keys[1]!.pubkey.toBase58();
+  const vault = system(329_600 + amount);
+  if (source === "pump") {
+    vault.data = Buffer.alloc(137);
+    vault.data.set([86, 255, 112, 14, 102, 53, 154, 250]);
+    owner.toBuffer().copy(vault.data, 8);
+    vault.owner = new PublicKey(PUMP_PROGRAM_ID);
+    vault.lamports = 682_375 + amount;
+  }
+  const post = { lamports: vault.lamports - amount, owner: vault.owner.toBase58() };
+  const closes: ScannedAccount[] = [];
+  if (empty) {
+    f.source.data.writeBigUInt64LE(0n, 64);
+    closes.push({ ...f.row, status: "empty", burn: false, uiAmount: 0, amountRaw: "0" });
+  } else {
+    f.accounts.pop();
+    f.sources.pop();
+  }
+  f.accounts.push(address);
+  f.sources.push(vault);
+  const gross = amount + (empty ? f.row.lamports : 0);
+  const { net, fee } = gaslessQuote(gross);
+  Object.assign(f.rpc, {
+    getMinimumBalanceForRentExemption: async (space: number) => space ? 682_375 : 329_600,
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 33000, accounts: [
+      system(net + f.state.mismatch), system(f.state.payer.lamports - f.state.cost), system(4_000_000 + fee),
+      ...(empty ? [null] : []), post,
+    ] } }),
+  });
+  const row = { source, items: [{ label: source, amount: "SOL", account: address, lamports: BigInt(amount) }] };
+  const selection = gaslessRewards([row], closes)!;
+  const preview = () => prepareGasless(f.rpc, f.sponsor.publicKey, owner, f.accounts, null, closes, undefined, selection.rewards);
+  return { ...f, preview, row, vault, post, ix, selection };
+}
+
+test("tiny creator fees show the gross gap and can be combined with empty rent without double charging", async () => {
+  const tiny = rewardFixture(321_130);
+  assert.equal(rewardShortfall(321_130), 386_870);
+  await assert.rejects(tiny.preview(), /0.00038687 SOL more/);
+  assert.equal(tiny.state.sent.length, 0);
+  const combined = rewardFixture(321_130, "pumpCreator", true);
+  const plan = await combined.preview();
+  assert.equal(plan.gross, 2_360_410);
+  assert.equal(plan.fee, 118_020);
+  assert.equal(plan.net, 2_242_390);
+  assert.equal(plan.burnRaw, 0n);
+  assert.equal(plan.tx.message.compiledInstructions[2]!.data[0], 9); // close first
+  plan.tx.sign([combined.owner]);
+  await combined.submit(plan.tx);
+  assert.equal(combined.state.sent.length, 1);
+});
+
+test("Pump.fun SOL claims verify both wallet PDAs, preserve rent and enforce 3x after signing", async () => {
+  for (const source of ["pumpCreator", "pump"] as const) {
+    const f = rewardFixture(708_000, source);
+    const plan = await f.preview();
+    assert.equal(plan.fee, 3 * plan.cost);
+    assert.equal(plan.net, 672_600);
+    assert.deepEqual(Buffer.from(plan.tx.message.compiledInstructions[3]!.data), f.ix.data);
+    plan.tx.sign([f.owner]);
+    f.state.cost++;
+    await assert.rejects(f.submit(plan.tx), /more before fees/);
+    f.state.cost--;
+    f.post.lamports--;
+    await assert.rejects(f.submit(plan.tx), /simulation/);
+    f.post.lamports++;
+    f.state.mismatch = -708_000;
+    await assert.rejects(f.submit(plan.tx), /simulation/);
+    f.state.mismatch = 0;
+    assert.equal(f.state.sent.length, 0);
+    await f.submit(plan.tx);
+    assert.equal(f.state.sent.length, 1);
+  }
+});
+
+test("gasless rewards reject token payouts, burns, spoofed vaults and stale balances", async () => {
+  const f = rewardFixture(900_000);
+  const item = f.row.items[0]!;
+  assert.equal(gaslessRewards([{ ...f.row, items: [{ ...item, mint: USDC }] }], []), null);
+  assert.equal(gaslessRewards([f.row, f.row], []), null);
+  assert.equal(gaslessRewards([{ ...f.row, source: "stake" }], []), null);
+  assert.equal(gaslessRewards([f.row], [usdcFixture().row]), null);
+  const plan = await f.preview();
+  plan.tx.sign([f.owner]);
+  f.vault.lamports++;
+  await assert.rejects(f.preview(), /reward changed/);
+  await assert.rejects(f.submit(plan.tx), /changed the cleanup/);
+  f.accounts[0] = key().toBase58();
+  await assert.rejects(f.submit(plan.tx));
+  const cashback = rewardFixture(900_000, "pump");
+  key().toBuffer().copy(cashback.vault.data, 8);
+  await assert.rejects(cashback.preview());
+  assert.equal(f.state.sent.length, 0);
 });
 
 test("sponsorship off by default, cross-origin requests refused and missing shared budget prevents broadcast", async () => {

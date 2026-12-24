@@ -54,7 +54,7 @@ const GROUPS: { title: string; rules: Rule[] }[] = [
       {
         id: "fees",
         title: "The fee can't be taken on its own",
-        body: `Standard rent recovery, rewards and stranded SOL cost ${FEE_PERCENT_LABEL}. Gasless cleanup costs ${GASLESS_FEE_PERCENT_LABEL} of recovered rent or separately withdrawn excess SOL and covers the network fee. Swaps carry a ${SWAP_PERCENT_LABEL} fee. If a transaction fails, only network fees may apply.`,
+        body: `Standard rent recovery, rewards and stranded SOL cost ${FEE_PERCENT_LABEL}. Gasless cleanup costs ${GASLESS_FEE_PERCENT_LABEL} of recovered rent, eligible Pump.fun SOL rewards or separately withdrawn excess SOL and covers the network fee. Swaps carry a ${SWAP_PERCENT_LABEL} fee. If a transaction fails, only network fees may apply.`,
       },
     ],
   },

@@ -160,11 +160,11 @@ they succeed.
 
 ## Fee
 
-- **3.5% of protocol rewards** in the original asset. No fee on inactive stake withdrawals.
+- **3.5% of standard protocol rewards** in the original asset. No fee on inactive stake withdrawals.
 - **3.5% of stranded SOL** withdrawn with standard recovery, and **3% of swap proceeds**.
 - **3.5% of rent recovered through standard cleanup** (`FEE_BPS = 350` in
   [`lib/config.ts`](lib/config.ts)), rounded down to the lamport.
-- **5% of sponsored rent or separately recovered excess SOL** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
+- **5% of sponsored rent, eligible Pump.fun SOL rewards or separately recovered excess SOL** (`GASLESS_FEE_BPS = 500`) replaces the standard rate. SolCleanup pays the network fee.
 - No service fee on compressed-NFT burns, which return no rent.
 - Fee wallet:
   [`HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp`](https://solscan.io/account/HXFZid9dFdTa2ARCf7MktM2xQaw9hguxX1Aoaa9Shamp)
@@ -343,6 +343,8 @@ supabase/           database schema for referrals and rate limits
 ## Optional gasless cleanup
 
 A connected wallet below 10,000 lamports can review up to eight eligible SPL Token or Token-2022 accounts. The owner signs the closes and receives rent less a single 5% gasless fee, rounded down to the lamport. SolCleanup pays the network fee separately. The wallet must support signing v0 transactions before broadcast. Rescan after confirmation to use the recovered SOL for other actions. Proceeds must cover the minimum wallet balance.
+
+Sponsored Pump.fun claims support native SOL creator fees and cashback. Combine them with empty token accounts for up to eight sources, without burns. The server derives the vaults from the signing wallet, checks the balances above rent and simulates the exact net payout. One 5% fee applies to the combined proceeds. Only the rent portion participates in referrals. On batches with rewards the retained fee must cover at least three times the quoted network fee, including priority fees. If the amount is too small, combine eligible sources, wait for rewards to grow or fund the wallet for standard claims.
 
 Stranded SOL can be recovered separately from one directly controlled token account or mint. The 5% gasless fee applies to the excess only. The account stays open and no tokens are burned. Selecting a recovery replaces other selections.
 
