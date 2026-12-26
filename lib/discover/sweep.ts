@@ -36,8 +36,7 @@ type Route = {
 // Account changes, invalid instructions and failed simulations still stop the review.
 export class SwapUnavailable extends ReviewError {}
 
-async function requestRoute(params: URLSearchParams): Promise<Route> {
-  const signal = AbortSignal.timeout(12_000);
+async function requestRoute(params: URLSearchParams, signal: AbortSignal, allowUnfiltered = true): Promise<Route> {
   for (;;) {
     let response: Response;
     try {
@@ -54,7 +53,7 @@ async function requestRoute(params: URLSearchParams): Promise<Route> {
     if (/no[ _]routes?[ _]found|could[ _]not[ _]find[ _]any[ _]route/i.test(reason)) {
       // The build endpoint sizes its own setup instructions. We replace them,
       // so try once without its compact-route filters and measure our actual tx.
-      if (params.has("maxBytes")) {
+      if (allowUnfiltered && params.has("maxBytes")) {
         params.delete("maxBytes");
         params.delete("maxAccounts");
         continue;
@@ -136,55 +135,64 @@ export async function sweep(connection: Connection, owner: PublicKey, a: Scanned
     ...(!nativeFee ? { platformFeeBps: String(SWAP_BPS), feeAccount: feeAta.toBase58() } : {}),
   });
   const expires = Date.now() + 90_000;
-  const route = await requestRoute(params);
-  const { swap, source, output, minimum, out } = validateRoute(route, a, owner, trader, nativeFee);
-  if (solPrice && a.valueUsd) requireCheck(Number(minimum) / 1e9 * solPrice >= a.valueUsd * 0.9,
-    "This quote is too far below the scanned value.");
-  const lookup = Object.keys(route.addressesByLookupTableAddress ?? {});
-  requireCheck(lookup.length <= 8);
-  const tables = await Promise.all(lookup.map(async (key) => {
-    const { value } = await connection.getAddressLookupTable(new PublicKey(key), { commitment: "confirmed" });
-    requireCheck(value && value.isActive(), "This route expired. Try again.");
-    return value;
-  }));
   const rentFee = feeFor(a.lamports);
-  const swapFee = nativeFee ? swapFeeFor(minimum) : 0n;
   const swapRentLamports = a.lamports - rentFee;
-  const minimumGain = minimum - swapFee + BigInt(swapRentLamports);
-  const deposit = await connection.getMinimumBalanceForRentExemption(165, "confirmed") +
-    await connection.getMinimumBalanceForRentExemption(size, "confirmed");
-  const close = (key: PublicKey, authority: PublicKey, tokenProgram = TOKEN_PROGRAM_ID) =>
-    createCloseAccountInstruction(key, owner, authority, [], tokenProgram);
-  const { transfers, referralCode } = solFeeTransfers(owner, BigInt(rentFee) + swapFee, referral);
-  const instructions = [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: 800_000 }),
-    createAssociatedTokenAccountInstruction(owner, source, trader, input, program),
-    createAssociatedTokenAccountInstruction(owner, output, trader, wsol),
-    createTransferCheckedInstruction(account, input, source, owner, raw, a.decimals, [], program),
-    swap,
-    close(source, trader, program), close(output, trader), close(account, owner, program),
-    ...transfers,
-  ];
   const closeCount = 3;
-  const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: PublicKey.default.toBase58(),
-    instructions: reviewBudget(instructions) }).compileToV0Message(tables);
-  if (sizeIssue(new VersionedTransaction(msg), closeCount)) {
-    throw new SwapUnavailable("This route is too large for wallet checks.");
+  const signal = AbortSignal.timeout(12_000);
+  async function build(compact: boolean): Promise<Action> {
+    const route = await requestRoute(params, signal, !compact);
+    const { swap, source, output, minimum, out } = validateRoute(route, a, owner, trader, nativeFee);
+    if (solPrice && a.valueUsd) requireCheck(Number(minimum) / 1e9 * solPrice >= a.valueUsd * 0.9,
+      "This quote is too far below the scanned value.");
+    const lookup = Object.keys(route.addressesByLookupTableAddress ?? {});
+    requireCheck(lookup.length <= 8);
+    const tables = await Promise.all(lookup.map(async (key) => {
+      const { value } = await connection.getAddressLookupTable(new PublicKey(key), { commitment: "confirmed" });
+      requireCheck(value && value.isActive(), "This route expired. Try again.");
+      return value;
+    }));
+    const swapFee = nativeFee ? swapFeeFor(minimum) : 0n;
+    const minimumGain = minimum - swapFee + BigInt(swapRentLamports);
+    const close = (key: PublicKey, authority: PublicKey, tokenProgram = TOKEN_PROGRAM_ID) =>
+      createCloseAccountInstruction(key, owner, authority, [], tokenProgram);
+    const { transfers, referralCode } = solFeeTransfers(owner, BigInt(rentFee) + swapFee, referral);
+    const instructions = [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 800_000 }),
+      createAssociatedTokenAccountInstruction(owner, source, trader, input, program),
+      createAssociatedTokenAccountInstruction(owner, output, trader, wsol),
+      createTransferCheckedInstruction(account, input, source, owner, raw, a.decimals, [], program),
+      swap,
+      close(source, trader, program), close(output, trader), close(account, owner, program),
+      ...transfers,
+    ];
+    const msg = new TransactionMessage({ payerKey: owner, recentBlockhash: PublicKey.default.toBase58(),
+      instructions: reviewBudget(instructions) }).compileToV0Message(tables);
+    if (sizeIssue(new VersionedTransaction(msg), closeCount)) {
+      // Jupiter sizes its own setup. Our temporary signer and three closes
+      // can push a valid quote past the wallet budget. Retry once before review.
+      if (compact || !params.has("maxBytes")) throw new SwapUnavailable("This route is too large for wallet checks.");
+      params.set("maxAccounts", "20");
+      params.set("maxBytes", referred ? "711" : "760");
+      return build(true);
+    }
+    const deposit = await connection.getMinimumBalanceForRentExemption(165, "confirmed") +
+      await connection.getMinimumBalanceForRentExemption(size, "confirmed");
+    return {
+      title: "Swap " + (a.symbol || shortAddress(a.mint)) + " for SOL", swapRentLamports, signer, tables, instructions, minimumGain, expires,
+      closeCount, referralCode,
+      recheck: async () => { requireCheck((await read()).nativeFee === nativeFee); },
+      details: [
+        ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],
+        ["Token mint", a.mint], ["Source to close", shortAddress(a.address)],
+        ["Quoted swap", sol(out)], ["Minimum swap · 0.5% slippage", sol(minimum)],
+        ["Account rent", sol(a.lamports)],
+        ["Temporary deposit · returned", sol(deposit)],
+      ],
+      feeDetails: [
+        ["Swap fee · " + SWAP_PERCENT_LABEL, nativeFee ? sol(swapFee) + " on minimum" : "Included by Jupiter"],
+        ["Rent fee · " + FEE_PERCENT_LABEL, sol(rentFee)],
+      ],
+    };
   }
-  return {
-    title: "Swap " + (a.symbol || shortAddress(a.mint)) + " for SOL", swapRentLamports, signer, tables, instructions, minimumGain, expires,
-    closeCount, referralCode,
-    recheck: async () => { requireCheck((await read()).nativeFee === nativeFee); },
-    details: [
-      ["Sell entire balance", units(raw, a.decimals) + " " + (a.symbol || shortAddress(a.mint))],
-      ["Token mint", a.mint], ["Source to close", shortAddress(a.address)],
-      ["Quoted swap", sol(out)], ["Minimum swap · 0.5% slippage", sol(minimum)],
-      ["Account rent", sol(a.lamports)],
-      ["Temporary deposit · returned", sol(deposit)],
-    ],
-    feeDetails: [
-      ["Swap fee · " + SWAP_PERCENT_LABEL, nativeFee ? sol(swapFee) + " on minimum" : "Included by Jupiter"],
-      ["Rent fee · " + FEE_PERCENT_LABEL, sol(rentFee)],
-    ],
-  };
+  return build(false);
 }

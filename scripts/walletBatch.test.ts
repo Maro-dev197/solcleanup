@@ -3,6 +3,7 @@ import test from "node:test";
 import { AddressLookupTableAccount, ComputeBudgetProgram, type Connection, Keypair, type MessageV0, PublicKey, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { executePlan, makeBatches, type Plan, type SigningWallet } from "../lib/close";
 import { approveSelection, type Preview } from "../lib/discover/transaction";
+import { vaultBalanceGuard } from "../lib/walletClose";
 import { creatorBalances, creatorClaim } from "../lib/discover/creators";
 import { applyRewardFees } from "../lib/discover/rewardFees";
 import { rewardJobs } from "../lib/discover/review";
@@ -513,6 +514,63 @@ test("a guarded v0 lookup keeps the same table, index and destination", () => {
   message.addressTableLookups[0]!.writableIndexes[0] = 0;
   message.addressTableLookups[0]!.accountKey = Keypair.generate().publicKey;
   assert.ok(!matchesReview(original, tx));
+});
+
+test("a wallet can recompile a USDC swap with reordered lookups and safety checks only", async () => {
+  for (const mode of ["equivalent", "amount", "recipient", "index", "permissions", "duplicate", "low return"]) {
+    const f = fixture(1);
+    const signer = Keypair.generate();
+    const tables = [0, 1].map(() => new AddressLookupTableAccount({
+      key: Keypair.generate().publicKey,
+      state: { deactivationSlot: 0xffffffffffffffffn, lastExtendedSlot: 0, lastExtendedSlotStartIndex: 0,
+        addresses: Array.from({ length: 5 }, () => Keypair.generate().publicKey) },
+    }));
+    const data = Buffer.alloc(8);
+    data.writeBigUInt64LE(680202n);
+    const action = f.previews[0]!.action;
+    Object.assign(action, { signer, tables, expires: Date.now() + 30000, swapRentLamports: 100, minimumGain: 6000n });
+    action.instructions.push({
+      programId: new PublicKey("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"), data,
+      keys: [{ pubkey: signer.publicKey, isSigner: true, isWritable: false },
+        ...tables.flatMap(t => t.state.addresses.slice(0, 4).map((pubkey, i) =>
+          ({ pubkey, isSigner: false, isWritable: i < 2 })))],
+    });
+    const sign = f.wallet.signTransaction!;
+    let approved: Uint8Array | undefined;
+    f.wallet.signTransaction = async tx => {
+      const review = TransactionMessage.decompile(tx.message, { addressLookupTableAccounts: tables });
+      // A guard before the swap changes which account is encountered first in each group.
+      review.instructions.unshift(...[1, 3].map(i => vaultBalanceGuard(tables[0]!.state.addresses[i]!, 0n)));
+      const m = review.compileToV0Message([...tables].reverse());
+      const route = m.compiledInstructions.at(-1)!;
+      const lookup = m.addressTableLookups[0]!;
+      if (mode === "amount") route.data[0] = 0;
+      if (mode === "recipient") route.accountKeyIndexes[1] = route.accountKeyIndexes[2]!;
+      if (mode === "index") lookup.writableIndexes[0] = 4;
+      if (mode === "permissions") lookup.readonlyIndexes.push(lookup.writableIndexes.pop()!);
+      if (mode === "duplicate") lookup.writableIndexes[0] = lookup.writableIndexes[1]!;
+      approved = m.serialize();
+      tx.message = m;
+      return sign(tx);
+    };
+    const simulate = f.connection.simulateTransaction;
+    f.connection.simulateTransaction = (async (tx: VersionedTransaction, opts: { sigVerify: boolean }) => {
+      if (approved) {
+        assert.deepEqual(tx.message.serialize(), approved);
+        assert.ok(tx.signatures.every(s => s.every(b => b === 0)));
+        if (mode === "low return") return { value: { err: null, accounts: [{ lamports: 100999 }] } };
+      }
+      return simulate(tx, opts);
+    }) as Connection["simulateTransaction"];
+    if (mode === "equivalent") {
+      await f.run();
+      assert.deepEqual(f.confirmed, [0]);
+      assert.equal(f.log.filter(x => x === "simulate").length, 2);
+    } else {
+      await assert.rejects(f.run(), mode === "low return" ? /below the reviewed minimum/ : /changed selection/, mode);
+      assert.ok(!f.log.includes("send"), mode);
+    }
+  }
 });
 
 test("multiple rent-only batches also use a single request on other batch wallets", async () => {

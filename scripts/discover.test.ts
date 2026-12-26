@@ -1331,7 +1331,8 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
   mint[44] = 6;
   mint[45] = 1;
   let platform = false, hasFeeAta = false;
-  let fallback = false, oversize = false;
+  let fallback = false, oversize = false, needsCompact = false;
+  const requests: URLSearchParams[] = [];
   let compactTaker: string | null = null;
   const connection = rpc({
     getMultipleAccountsInfo: async () => [token(input, owner), info(mint, program), hasFeeAta ? token(output, wallet) : null],
@@ -1339,6 +1340,7 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
   });
   t.mock.method(globalThis, "fetch", async (url: string) => {
     const params = new URL(url).searchParams;
+    requests.push(params);
     assert.equal(params.get("platformFeeBps"), platform ? "300" : null);
     assert.equal(params.get("feeAccount"), platform ? feeAta.toBase58() : null);
     if (fallback && params.has("maxBytes")) {
@@ -1355,7 +1357,9 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
     const keys = [trader, getAssociatedTokenAddressSync(input, trader), getAssociatedTokenAddressSync(output, trader),
       input, output, program, program, jup, PublicKey.findProgramAddressSync([Buffer.from("__event_authority")], jup)[0], jup];
     if (platform) keys.push(feeAta);
-    if (oversize) keys.push(...Array.from({ length: 24 }, () => Keypair.generate().publicKey));
+    if (oversize || (needsCompact && params.get("maxAccounts") !== "20")) {
+      keys.push(...Array.from({ length: 24 }, () => Keypair.generate().publicKey));
+    }
     const data = dataFor(38, "bb64facc31c4af14");
     data.writeBigUInt64LE(80000n, 8);
     data.writeBigUInt64LE(1000000n, 16);
@@ -1390,6 +1394,17 @@ test("Sweep builds exactly one 3% fee and returns all three accounts to the owne
     assert.ok(closes.every(ix => ix.keys[1]!.pubkey.equals(owner)));
     assert.ok(closes.some(ix => ix.keys[0]!.pubkey.equals(account)));
   }
+  requests.length = 0;
+  needsCompact = true;
+  const smaller = await sweep(connection, owner, a, 80);
+  assert.equal(smaller.minimumGain, 965000n + 995000n);
+  assert.deepEqual(requests.map(p => p.get("maxBytes")), ["850", "760"]);
+  assert.ok(requests.every(p => p.get("taker") === smaller.signer!.publicKey.toBase58() && p.get("amount") === a.amountRaw));
+  oversize = true;
+  requests.length = 0;
+  await assert.rejects(sweep(connection, owner, a, 80), /too large/);
+  assert.equal(requests.length, 2);
+  needsCompact = oversize = false;
   fallback = true;
   const retried = await sweep(connection, owner, a, 80);
   assert.equal(retried.minimumGain, 965000n + 995000n);

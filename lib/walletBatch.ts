@@ -61,6 +61,22 @@ const assertions = new Set([2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
 export const isWalletAssertion = (data: Uint8Array, targets: number) =>
   targets === 1 && data.length > 1 && assertions.has(data[0]!);
 
+// v0 loads all writable entries across the tables first, then all read-only
+// entries. A table address and slot identify the account independently of order.
+function lookupSlots(message: MessageV0) {
+  const tables = new Set<string>();
+  const writable: string[] = [];
+  const readonly: string[] = [];
+  for (const lookup of message.addressTableLookups) {
+    const table = lookup.accountKey.toBase58();
+    if (tables.has(table) || !(lookup.writableIndexes.length || lookup.readonlyIndexes.length)) return;
+    tables.add(table);
+    for (const index of lookup.writableIndexes) writable.push(table + ":" + index);
+    for (const index of lookup.readonlyIndexes) readonly.push(table + ":" + index);
+  }
+  return writable.concat(readonly);
+}
+
 /** Wallets can recompile the v0 key list with or without Lighthouse assertions.
  * Reindex a private copy of the review, never the wallet's signed message. */
 export function matchesReview(original: Buffer, tx: VersionedTransaction) {
@@ -89,9 +105,21 @@ export function matchesReview(original: Buffer, tx: VersionedTransaction) {
         (expected.isAccountSigner(i) && i !== j)) return false;
     indices.push(j);
   }
-  // Lookup tables must remain byte-identical. Their loaded keys follow all
-  // static keys, so only an added guard key shifts loaded indices.
-  const remap = (i: number) => i < oldKeys.length ? indices[i]! : i + added;
+  // Wallets may reorder a swap's tables or the slots within a table. Require
+  // a one-to-one match with the same privileges before comparing instructions.
+  const before = lookupSlots(expected);
+  const after = lookupSlots(actual);
+  if (!before || !after || before.length !== after.length) return false;
+  const loaded = new Map(after.map((slot, index) => [slot, keys.length + index]));
+  if (loaded.size !== after.length) return false;
+  for (const slot of before) {
+    const j = loaded.get(slot);
+    if (j === undefined || expected.isAccountWritable(indices.length) !== actual.isAccountWritable(j)) return false;
+    loaded.delete(slot);
+    indices.push(j);
+  }
+  const remap = (i: number) => indices[i]!;
+  expected.addressTableLookups = actual.addressTableLookups;
   expected.staticAccountKeys = keys;
   expected.header.numReadonlyUnsignedAccounts += added;
   for (const ix of expected.compiledInstructions) {

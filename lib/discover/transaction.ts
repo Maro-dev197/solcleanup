@@ -147,10 +147,15 @@ function feeQuote({ action, fee, change }: Preview): FeeQuote {
 }
 
 // Check the actual wallet message (without signatures) immediately before
-// a reward transfer or asset removal. Preserve the reviewed checks when
+// a swap, reward transfer or asset removal. Preserve the reviewed checks when
 // a wallet reprices the transaction or refreshes the blockhash.
 async function recheckSignedAction(connection: Connection, owner: PublicKey, preview: Preview,
-  signed: VersionedTransaction, quote: FeeQuote, lastValidBlockHeight: number) {
+  signed: VersionedTransaction, quote: FeeQuote, lastValidBlockHeight: number, index = 0) {
+  const { action } = preview;
+  const checkReturn = action.rewardFees || action.closedAsset || action.swapRentLamports !== undefined;
+  // Earlier transactions in the same selection can affect later accounts.
+  if (index > 0 || action.kind || checkReturn) await action.recheck();
+  if (!checkReturn) return;
   const { fee, change } = await simulate(connection, owner, preview.action,
     { blockhash: signed.message.recentBlockhash, lastValidBlockHeight }, signed.message);
   requireCheck(fee === (quote.adjustedFee ?? preview.fee), "The network fee changed. Review again.");
@@ -169,18 +174,13 @@ export async function approve(connection: Connection, wallet: SigningWallet, pre
   const signed = await signReviewed(wallet, tx, { connection, current, quotes: [quote] });
   requireCheck(current(), "Wallet changed. Nothing was submitted.");
   requireCheck(!action.expires || Date.now() < action.expires, "Quote expired before submission. Review again.");
-  // The fee transfer has a fixed amount. Recheck the source and the wallet's
-  // net reward delta after approval in case the payout changed meanwhile.
-  if (action.kind || action.rewardFees) {
-    await action.recheck();
-    if (action.rewardFees || action.closedAsset) await recheckSignedAction(connection, wallet.publicKey, preview, signed, quote, lastValidBlockHeight);
-    requireCheck(current(), "Wallet changed. Nothing was submitted.");
-  }
+  await recheckSignedAction(connection, wallet.publicKey, preview, signed, quote, lastValidBlockHeight);
   if (quote.adjustedFee !== undefined) {
     if (quote.refreshedBlockhash) await checkWalletBlockhash(connection, quote.refreshedBlockhash);
-    requireCheck(await connection.getBlockHeight("confirmed") <= lastValidBlockHeight &&
-      current() && (!action.expires || Date.now() < action.expires), "Wallet changed or approval expired. Review again.");
+    requireCheck(await connection.getBlockHeight("confirmed") <= lastValidBlockHeight, "Wallet changed or approval expired. Review again.");
   }
+  requireCheck(current(), "Wallet changed. Nothing was submitted.");
+  requireCheck(!action.expires || Date.now() < action.expires, "Quote expired before submission. Review again.");
   if (action.signer) signed.sign([action.signer]);
   onPhase?.("sending");
   const outcome = await sendAndConfirm(connection, signed.serialize(), lastValidBlockHeight, onBroadcast, quote.refreshedBlockhash);
@@ -279,11 +279,9 @@ export async function approveSelection(connection: Connection, wallet: SigningWa
   phase("sending");
   for (const [index, bytes] of raw.entries()) {
     check(index);
-    // Earlier claims can affect later accounts. Preflight also stays enabled on send.
     const preview = previews[index]!;
-    if (index > 0 || preview.action.kind || preview.action.rewardFees) await preview.action.recheck();
     const quote = quotes[index]!;
-    if (preview.action.rewardFees || preview.action.closedAsset) await recheckSignedAction(connection, wallet.publicKey, preview, signed[index]!, quote, block.lastValidBlockHeight);
+    await recheckSignedAction(connection, wallet.publicKey, preview, signed[index]!, quote, block.lastValidBlockHeight, index);
     if (quote.refreshedBlockhash) await checkWalletBlockhash(connection, quote.refreshedBlockhash);
     await checkHeight(index);
     const outcome = await sendAndConfirm(connection, bytes, block.lastValidBlockHeight, broadcast, quote.refreshedBlockhash);
